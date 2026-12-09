@@ -110,6 +110,20 @@ assert not rules or rules[-1] == "direct(all)", "direct(all) must be last"
 PY
 }
 
+yaml_direct_outbound_is_ipv4_only() {
+    python3 - "$CONFIG" <<'PY'
+import sys
+import yaml
+
+config = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+outbounds = config.get("outbounds") or []
+direct = [ob for ob in outbounds if isinstance(ob, dict) and ob.get("name") == "direct"]
+assert len(direct) == 1, f"expected exactly 1 direct outbound, got {len(direct)}"
+mode = (direct[0].get("direct") or {}).get("mode")
+assert str(mode) == "4", f"expected direct.mode == 4, got {mode!r}"
+PY
+}
+
 # Ссылка нужного типа (porthop / standard / nopin / official) на адрес HOST_IP.
 link_for() {
     local kind="$1" password pin
@@ -172,9 +186,9 @@ trace_via_client() {
 warp_state() {
     local trace="$1"
     case "$trace" in
-        *"warp=on"*)  echo "on" ;;
-        *"warp=off"*) echo "off" ;;
-        *)            echo "none" ;;
+        *"warp=on"*|*"warp=plus"*) echo "on" ;;
+        *"warp=off"*)              echo "off" ;;
+        *)                         echo "none" ;;
     esac
 }
 
@@ -246,6 +260,7 @@ t_check "hysteria-server в автозагрузке" systemctl is-enabled --qui
 [[ "$(file_mode_owner /etc/hysteria/server.key)" == "640 root:hysteria" ]] \
     && t_ok "server.key: 640 root:hysteria" || t_fail "server.key: $(file_mode_owner /etc/hysteria/server.key)"
 t_check "config.yaml — валидный YAML без дублей в ACL" yaml_is_valid_without_duplicates
+t_check "direct outbound: ровно один, строгий IPv4-only (mode: 4)" yaml_direct_outbound_is_ipv4_only
 t_check "5G QUIC тюнинг включён в config.yaml" config_has_quic_tuning "$CONFIG"
 t_check "vpn-admin установлен" test -x /usr/local/bin/vpn-admin
 t_check "vpn-healthcheck установлен" test -x /usr/local/bin/vpn-healthcheck
@@ -303,9 +318,15 @@ LINK_OUT=$(vpn-admin link 2>&1)
     || t_fail "vpn-admin link: нет pinSHA256=${PIN} или sni=${CERT_CN}"
 [[ "$LINK_OUT" == *"hysteria2://"* && "$LINK_OUT" == *"mport=443,20000-50000"* ]] \
     && t_ok "vpn-admin link: есть официальная ссылка и ссылка с mport" || t_fail "vpn-admin link: не все типы ссылок"
+[[ "$LINK_OUT" == *"MITM"* && "$LINK_OUT" == *"#Hysteria2-PortHop-UNSAFE-NoPin"* ]] \
+    && t_ok "vpn-admin link: явное предупреждение о MITM для ссылки без pinSHA256" \
+    || t_fail "vpn-admin link: нет предупреждения о MITM для nopin"
 
 STATUS_OUT=$(vpn-admin status 2>&1)
 [[ "$STATUS_OUT" == *"РАБОТАЕТ"* ]] && t_ok "vpn-admin status: служба работает" || t_fail "vpn-admin status: ${STATUS_OUT}"
+[[ "$STATUS_OUT" == *"ТОЛЬКО IPv4 (mode: 4)"* ]] \
+    && t_ok "vpn-admin status: отображает строгий IPv4-only (mode: 4)" \
+    || t_fail "vpn-admin status: нет статуса mode: 4"
 
 BYPASS_OUT=$(vpn-admin ru-bypass 2>&1)
 [[ "$BYPASS_OUT" == *"sberbank.ru"* && "$BYPASS_OUT" == *"Hiddify"* ]] \
@@ -346,6 +367,9 @@ BACKUPS_AFTER=$(find "$BACKUP_DIR" -maxdepth 1 -name 'config_*.yaml' 2>/dev/null
 vpn-admin password "$ORIGINAL_PASSWORD" > /dev/null 2>&1 && t_ok "исходный пароль возвращён" || t_fail "не удалось вернуть пароль"
 
 if [[ "$WARP_ACTIVE" == true ]]; then
+    [[ "$STATUS_OUT" == *"внешний выход OK"* ]] \
+        && t_ok "vpn-admin status: подтверждён внешний HTTPS-выход WARP" \
+        || t_fail "vpn-admin status: не подтверждён внешний выход WARP"
     vpn-admin test-ai > "${WORK_DIR}/test-ai.log" 2>&1 && t_ok "vpn-admin test-ai" \
         || t_fail "vpn-admin test-ai: $(cat "${WORK_DIR}/test-ai.log")"
     if vpn-admin google-mode direct > /dev/null 2>&1 && [[ "$(get_google_mode "$CONFIG")" == "direct" ]]; then
@@ -498,6 +522,16 @@ t_section "6. Healthcheck"
 RC=$?
 [[ $RC -eq 0 ]] && t_ok "vpn-healthcheck завершился успешно" || t_fail "vpn-healthcheck: код ${RC}"
 systemctl stop "$SERVICE"
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p /run/lock
+    flock -x /run/lock/vpn-healthcheck.lock -c '/usr/local/bin/vpn-healthcheck'
+    RC=$?
+    if [[ $RC -eq 0 ]] && ! systemctl is-active --quiet "$SERVICE"; then
+        t_ok "vpn-healthcheck: flock предотвратил параллельный запуск"
+    else
+        t_fail "vpn-healthcheck: flock не остановил повторный запуск (rc=${RC})"
+    fi
+fi
 /usr/local/bin/vpn-healthcheck
 t_check "vpn-healthcheck поднял остановленный Hysteria" wait_service_active
 
@@ -525,9 +559,26 @@ for domain in "${RECOMMENDED_WARP_DOMAINS[@]}"; do
 done
 [[ -z "$MISSING" ]] && t_ok "после upgrade: все рекомендуемые домены на месте" || t_fail "после upgrade нет:${MISSING}"
 t_check "после upgrade: YAML валиден, дублей нет" yaml_is_valid_without_duplicates
+t_check "после upgrade: direct outbound ровно один и mode: 4" yaml_direct_outbound_is_ipv4_only
 t_check "после upgrade: служба активна" wait_service_active
 AGAIN=$(vpn-admin upgrade -y 2>&1)
 [[ "$AGAIN" == *"уже актуален"* ]] && t_ok "повторный upgrade: изменений нет" || t_fail "повторный upgrade что-то меняет"
+
+# Кейс миграции существующего mode: 46 -> mode: 4 без дубля direct outbound
+sed 's/mode: 4$/mode: 46/' "$CONFIG" > "${WORK_DIR}/mode46.yaml"
+cat "${WORK_DIR}/mode46.yaml" > "$CONFIG"
+grep -q 'mode: 46' "$CONFIG" && t_ok "подготовлен тестовый конфиг с mode: 46" \
+    || t_fail "не удалось подставить mode: 46 для теста миграции"
+vpn-admin upgrade -y > "${WORK_DIR}/upgrade46.log" 2>&1
+RC=$?
+[[ $RC -eq 0 ]] && t_ok "vpn-admin upgrade -y (mode: 46 -> 4) завершился успешно" \
+    || t_fail "upgrade mode: 46 -> 4: код ${RC}: $(cat "${WORK_DIR}/upgrade46.log")"
+grep -q 'mode: 4 вместо mode: 46' "${WORK_DIR}/upgrade46.log" \
+    && t_ok "upgrade46.log подтверждает миграцию 46 -> 4" \
+    || t_fail "в upgrade46.log нет записи о миграции 46 -> 4"
+t_check "после миграции 46 -> 4: direct ровно один и mode: 4" yaml_direct_outbound_is_ipv4_only
+t_check "после миграции 46 -> 4: YAML валиден" yaml_is_valid_without_duplicates
+t_check "после миграции 46 -> 4: служба активна" wait_service_active
 
 cat "$SAVED_CONFIG" > "$CONFIG"
 systemctl restart "$SERVICE"

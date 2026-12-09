@@ -180,7 +180,7 @@ build_links() {
 
     printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
     printf 'standard\thy2://%s@%s:%s?%s#Hysteria2\n' "$password" "$ip" "$LISTEN_PORT" "$pinned"
-    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
+    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-UNSAFE-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
     printf 'official\thysteria2://%s@%s:%s/?%s#Hysteria2-Official\n' "$password" "$ip" "$ports" "$pinned"
 }
 
@@ -284,7 +284,7 @@ outbounds:
   - name: direct
     type: direct
     direct:
-      mode: 46
+      mode: 4
 
 acl:
   inline:
@@ -308,6 +308,15 @@ EOF
             done
         fi
         printf '    - direct(all)\n'
+    else
+        cat <<EOF
+
+outbounds:
+  - name: direct
+    type: direct
+    direct:
+      mode: 4
+EOF
     fi
 }
 
@@ -356,7 +365,7 @@ warp_is_on() {
     local trace
     trace=$(curl -s -x "socks5h://127.0.0.1:${WARP_SOCKS_PORT}" --connect-timeout 5 --max-time 10 \
         https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
-    [[ "$trace" == *"warp=on"* ]]
+    [[ "$trace" == *"warp=on"* || "$trace" == *"warp=plus"* ]]
 }
 
 # ============================================================
@@ -763,13 +772,24 @@ print_summary() {
     fi
     echo -e "  ${BOLD}Port Hopping:${NC}    ${GREEN}${HOP_PORT_START}-${HOP_PORT_END} UDP${NC}"
     echo ""
-    echo -e "  ${BOLD}1. Рекомендуемая ссылка (port hopping + sni + закреплённый сертификат):${NC}"
-    echo -e "  ${CYAN}${porthop}${NC}"
+    if [[ -n "$pin" ]]; then
+        echo -e "  ${BOLD}1. Рекомендуемая ссылка (port hopping + sni + закреплённый сертификат):${NC}"
+        echo -e "  ${CYAN}${porthop}${NC}"
+        echo ""
+        echo -e "  ${BOLD}2. Стандартная ссылка (порт ${LISTEN_PORT}, лучше для мобильных сетей 4G/5G):${NC}"
+        echo -e "  ${DIM}${standard}${NC}"
+    else
+        warn "Не удалось получить pinSHA256 сертификата — защита от подмены сервера (MITM) отключена во всех ссылках!"
+        echo ""
+        echo -e "  ${YELLOW}${BOLD}1. Рекомендуемая ссылка (port hopping + sni, ⚠ БЕЗ pinSHA256 — сертификат не прочитан, риск MITM!):${NC}"
+        echo -e "  ${CYAN}${porthop}${NC}"
+        echo ""
+        echo -e "  ${YELLOW}${BOLD}2. Стандартная ссылка (порт ${LISTEN_PORT}, ⚠ БЕЗ pinSHA256 — сертификат не прочитан, риск MITM!):${NC}"
+        echo -e "  ${DIM}${standard}${NC}"
+    fi
     echo ""
-    echo -e "  ${BOLD}2. Стандартная ссылка (порт ${LISTEN_PORT}, лучше для мобильных сетей 4G/5G):${NC}"
-    echo -e "  ${DIM}${standard}${NC}"
-    echo ""
-    echo -e "  ${BOLD}3. Если клиент не подключается по ссылкам 1–2 (без pinSHA256):${NC}"
+    echo -e "  ${YELLOW}${BOLD}3. ⚠ НЕБЕЗОПАСНО (без pinSHA256 — риск MITM / подмены сервера!):${NC}"
+    echo -e "  ${DIM}   Только для временной диагностики, если клиент не поддерживает pinSHA256 (сертификат не проверяется).${NC}"
     echo -e "  ${DIM}${nopin}${NC}"
     echo ""
     echo -e "  ${DIM}Все ссылки и официальный формат: vpn-admin link${NC}"

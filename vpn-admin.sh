@@ -47,8 +47,15 @@ PASSWORD_MAX_LEN=64
 VPN_ADMIN_URL="https://raw.githubusercontent.com/Fulsepredict/Admin_vpn/main/vpn-admin.sh"
 VPN_ADMIN_PATH="/usr/local/bin/vpn-admin"
 HEALTHCHECK_PATH="/usr/local/bin/vpn-healthcheck"
-HEALTHCHECK_LOG="/var/log/vpn-healthcheck.log"
+HEALTHCHECK_LOG="${VPN_ADMIN_HEALTHCHECK_LOG:-/var/log/vpn-healthcheck.log}"
+HEALTHCHECK_LOCK="${VPN_ADMIN_HEALTHCHECK_LOCK:-/run/lock/vpn-healthcheck.lock}"
 HEALTHCHECK_LOG_MAX_LINES=1000
+WARP_TRACE_URL="https://www.cloudflare.com/cdn-cgi/trace"
+WARP_EGRESS_URL_1="https://connectivitycheck.gstatic.com/generate_204"
+WARP_EGRESS_URL_2="https://detectportal.firefox.com/success.txt"
+WARP_CONNECT_TIMEOUT_SEC=4
+WARP_MAX_TIME_SEC=6
+WARP_CLI_TIMEOUT_SEC=15
 
 # Домены экосистемы Google / Gemini / Antigravity.
 # ВАЖНО: должен совпадать с GOOGLE_DOMAINS в setup.sh.
@@ -141,15 +148,75 @@ hysteria_version() {
 
 # Вывод curl сохраняем в переменную, а не передаём в grep -q: при pipefail
 # grep -q может оборвать curl (SIGPIPE), и проверка ложно скажет «WARP выключен».
+trace_has_warp() {
+    [[ "$1" == *"warp=on"* || "$1" == *"warp=plus"* ]]
+}
+
+config_uses_warp() {
+    local file="$1"
+    [[ -f "$file" ]] || return 1
+    grep -Eq '^([[:space:]]*-[[:space:]]+|[[:space:]]+)name:[[:space:]]*(warp_proxy|"warp_proxy"|'\''warp_proxy'\'')([[:space:]]+#.*|[[:space:]]*)$' "$file" \
+        || grep -Eq "^[[:space:]]+addr:[[:space:]]*(127\.0\.0\.1:${WARP_PORT}|\"127\.0\.0\.1:${WARP_PORT}\"|'127\.0\.0\.1:${WARP_PORT}')([[:space:]]+#.*|[[:space:]]*)$" "$file"
+}
+
 warp_trace() {
-    curl -s -x "socks5h://127.0.0.1:${WARP_PORT}" --connect-timeout 5 --max-time 10 \
-        https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true
+    curl -s -x "socks5h://127.0.0.1:${WARP_PORT}" \
+        --connect-timeout "$WARP_CONNECT_TIMEOUT_SEC" --max-time "$WARP_MAX_TIME_SEC" \
+        "$WARP_TRACE_URL" 2>/dev/null || true
 }
 
 warp_is_on() {
     local trace
     trace=$(warp_trace)
-    [[ "$trace" == *"warp=on"* ]]
+    trace_has_warp "$trace"
+}
+
+classify_warp_probe() {
+    local trace_rc="$1" trace_body="$2" egress_rc="$3"
+    case "$trace_rc" in
+        0)
+            if ! trace_has_warp "$trace_body"; then
+                echo "warp_off"
+            elif (( egress_rc != 0 )); then
+                echo "degraded"
+            else
+                echo "ok"
+            fi
+            ;;
+        7)  echo "refused" ;;
+        28) echo "timeout" ;;
+        97) echo "proxy_error" ;;
+        *)  echo "error" ;;
+    esac
+}
+
+warp_egress_ok() {
+    local url code="" rc=0
+    for url in "$WARP_EGRESS_URL_1" "$WARP_EGRESS_URL_2"; do
+        code=""
+        rc=0
+        code=$(curl -s -o /dev/null -w "%{http_code}" -x "socks5h://127.0.0.1:${WARP_PORT}" \
+            --connect-timeout "$WARP_CONNECT_TIMEOUT_SEC" --max-time "$WARP_MAX_TIME_SEC" \
+            "$url" 2>/dev/null) || rc=$?
+        if (( rc == 0 )) && [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+warp_probe_details() {
+    local trace="" trace_rc=0 egress_rc=1 status=""
+    trace=$(curl -s -x "socks5h://127.0.0.1:${WARP_PORT}" \
+        --connect-timeout "$WARP_CONNECT_TIMEOUT_SEC" --max-time "$WARP_MAX_TIME_SEC" \
+        "$WARP_TRACE_URL" 2>/dev/null) || trace_rc=$?
+    if (( trace_rc == 0 )) && trace_has_warp "$trace"; then
+        if warp_egress_ok; then
+            egress_rc=0
+        fi
+    fi
+    status=$(classify_warp_probe "$trace_rc" "$trace" "$egress_rc")
+    printf '%s %s\n' "$status" "$trace_rc"
 }
 
 # ============================================================
@@ -377,42 +444,400 @@ enable_sniff_rewrite() {
     replace_file_content "$file" "$tmp"
 }
 
+config_has_direct_outbound() {
+    awk '
+        function lead_ws_len(line) {
+            if (match(line, /^[ \t]+/)) return RLENGTH
+            return 0
+        }
+        function check_item(   i, item_key_col, is_direct) {
+            if (item_n == 0) return
+            item_key_col = 0
+            if (match(buf[1], /^[ \t]*-[ \t]+/)) item_key_col = RLENGTH
+            is_direct = 0
+            for (i = 1; i <= item_n; i++) {
+                if ((i == 1 || lead_ws_len(buf[i]) == item_key_col) \
+                    && buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)name:[ \t]*(direct|"direct"|'\''direct'\'')([ \t]+#.*|[ \t]*)$/) {
+                    is_direct = 1
+                    break
+                }
+            }
+            if (is_direct) found = 1
+            item_n = 0
+        }
+        /^outbounds:([ \t]+#.*|[ \t]*)$/ {
+            if (in_out) check_item()
+            in_out = 1
+            list_indent = -1
+            item_n = 0
+            next
+        }
+        /^[^ \t#]/ && !/^-[ \t]/ {
+            if (in_out) check_item()
+            in_out = 0
+            next
+        }
+        in_out {
+            if ($0 ~ /^[ \t]*-[ \t]/) {
+                ws = lead_ws_len($0)
+                if (list_indent == -1) {
+                    list_indent = ws
+                }
+                if (ws == list_indent) {
+                    check_item()
+                    item_n = 1
+                    buf[1] = $0
+                    next
+                }
+            }
+            if (item_n > 0) {
+                item_n++
+                buf[item_n] = $0
+            }
+        }
+        END {
+            if (in_out) check_item()
+            exit !found
+        }
+    ' "$1"
+}
+
 config_has_ipv4_direct_outbound() {
     awk '
-        /^[^[:space:]#]/ { in_out = ($0 ~ /^outbounds:/) }
-        in_out && /^[[:space:]]+-[[:space:]]*name:[[:space:]]*direct[[:space:]]*$/ { in_direct = 1; next }
-        in_out && /^[[:space:]]+-[[:space:]]*name:/ { in_direct = 0 }
-        in_out && in_direct && /^[[:space:]]+mode:[[:space:]]*46[[:space:]]*$/ { found = 1 }
-        END { exit !found }
+        function lead_ws_len(line) {
+            if (match(line, /^[ \t]+/)) return RLENGTH
+            return 0
+        }
+        function is_blank_or_comment(line) {
+            return (line ~ /^[ \t]*(#.*)?$/)
+        }
+        function check_item(   i, item_key_col, is_direct, in_direct_block, direct_col, ws) {
+            if (item_n == 0) return
+            item_key_col = 0
+            if (match(buf[1], /^[ \t]*-[ \t]+/)) item_key_col = RLENGTH
+            is_direct = 0
+            for (i = 1; i <= item_n; i++) {
+                if ((i == 1 || lead_ws_len(buf[i]) == item_key_col) \
+                    && buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)name:[ \t]*(direct|"direct"|'\''direct'\'')([ \t]+#.*|[ \t]*)$/) {
+                    is_direct = 1
+                    break
+                }
+            }
+            if (is_direct) {
+                in_direct_block = 0
+                direct_col = 0
+                for (i = 1; i <= item_n; i++) {
+                    if (is_blank_or_comment(buf[i])) continue
+                    ws = lead_ws_len(buf[i])
+                    if (in_direct_block && ws <= direct_col) {
+                        in_direct_block = 0
+                    }
+                    if ((i == 1 || ws == item_key_col) \
+                        && buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)direct:([ \t]+#.*|[ \t]*)$/) {
+                        in_direct_block = 1
+                        direct_col = item_key_col
+                        continue
+                    }
+                    if (in_direct_block && ws > direct_col \
+                        && buf[i] ~ /^[ \t]+mode:[ \t]*(4|"4"|'\''4'\'')([ \t]+#.*|[ \t]*)$/) {
+                        found = 1
+                        break
+                    }
+                }
+            }
+            item_n = 0
+        }
+        /^outbounds:([ \t]+#.*|[ \t]*)$/ {
+            if (in_out) check_item()
+            in_out = 1
+            list_indent = -1
+            item_n = 0
+            next
+        }
+        /^[^ \t#]/ && !/^-[ \t]/ {
+            if (in_out) check_item()
+            in_out = 0
+            next
+        }
+        in_out {
+            if ($0 ~ /^[ \t]*-[ \t]/) {
+                ws = lead_ws_len($0)
+                if (list_indent == -1) {
+                    list_indent = ws
+                }
+                if (ws == list_indent) {
+                    check_item()
+                    item_n = 1
+                    buf[1] = $0
+                    next
+                }
+            }
+            if (item_n > 0) {
+                item_n++
+                buf[item_n] = $0
+            }
+        }
+        END {
+            if (in_out) check_item()
+            exit !found
+        }
     ' "$1"
 }
 
 ensure_ipv4_direct_outbound() {
-    local file="$1" tmp
-    grep -Eq '^outbounds:' "$file" || return 0
+    local file="$1" tmp has_outbounds=0
     config_has_ipv4_direct_outbound "$file" && return 0
-    tmp=$(mktemp)
-    awk '
-        /^[^[:space:]#]/ {
-            if (in_out && !inserted) {
-                print "  - name: direct"
-                print "    type: direct"
-                print "    direct:"
-                print "      mode: 46"
-                inserted = 1
+    if grep -Eq '^outbounds:([[:space:]]+#.*|[[:space:]]*|[[:space:]]*\[[[:space:]]*\]([[:space:]]+#.*|[[:space:]]*))$' "$file"; then
+        has_outbounds=1
+    elif ! grep -Eq '^acl:([[:space:]]+#.*|[[:space:]]*)$' "$file"; then
+        return 0
+    fi
+    tmp=$(mktemp) || return 1
+    if ! awk -v has_outbounds="$has_outbounds" '
+        function spaces(n,   s, k) {
+            s = ""
+            for (k = 0; k < n; k++) s = s " "
+            return s
+        }
+        function lead_ws_len(line) {
+            if (match(line, /^[ \t]+/)) return RLENGTH
+            return 0
+        }
+        function is_blank_or_comment(line) {
+            return (line ~ /^[ \t]*(#.*)?$/)
+        }
+        function print_out_trail(   k) {
+            for (k = 1; k <= out_trail_n; k++) print out_trail[k]
+            out_trail_n = 0
+        }
+        function emit_new_direct(indent) {
+            print indent "- name: direct"
+            print indent "  type: direct"
+            print indent "  direct:"
+            print indent "    mode: 4"
+        }
+        function flush_item(keep_trailing_outside,   i, j, last_code, item_key_col, item_key_indent, is_direct, direct_idx, direct_is_flow, direct_line_prefix, direct_key_indent, direct_col, in_direct_block, mode_idx, child_indent, ws) {
+            if (item_n == 0) return
+            last_code = 0
+            for (i = 1; i <= item_n; i++) {
+                if (!is_blank_or_comment(buf[i])) last_code = i
             }
-            in_out = ($0 ~ /^outbounds:/)
+            if (last_code == 0) {
+                for (i = 1; i <= item_n; i++) {
+                    if (keep_trailing_outside) {
+                        out_trail[++out_trail_n] = buf[i]
+                    } else {
+                        print buf[i]
+                    }
+                }
+                item_n = 0
+                return
+            }
+
+            item_key_col = 0
+            if (match(buf[1], /^[ \t]*-[ \t]+/)) item_key_col = RLENGTH
+            item_key_indent = ""
+            for (i = 2; i <= last_code; i++) {
+                if (!is_blank_or_comment(buf[i]) && lead_ws_len(buf[i]) == item_key_col) {
+                    item_key_indent = substr(buf[i], 1, item_key_col)
+                    break
+                }
+            }
+            if (item_key_indent == "") item_key_indent = spaces(item_key_col)
+
+            is_direct = 0
+            for (i = 1; i <= last_code; i++) {
+                if ((i == 1 || lead_ws_len(buf[i]) == item_key_col) \
+                    && buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)name:[ \t]*(direct|"direct"|'\''direct'\'')([ \t]+#.*|[ \t]*)$/) {
+                    is_direct = 1
+                    break
+                }
+            }
+
+            if (!is_direct) {
+                for (i = 1; i <= last_code; i++) print buf[i]
+            } else {
+                found_direct = 1
+                direct_idx = 0
+                direct_is_flow = 0
+                direct_line_prefix = ""
+                direct_key_indent = ""
+                direct_col = item_key_col
+                mode_idx = 0
+                child_indent = ""
+                in_direct_block = 0
+
+                for (i = 1; i <= last_code; i++) {
+                    if (is_blank_or_comment(buf[i])) continue
+                    ws = lead_ws_len(buf[i])
+                    if (in_direct_block && ws <= direct_col) {
+                        in_direct_block = 0
+                    }
+                    if (direct_idx == 0 && (i == 1 || ws == item_key_col)) {
+                        if (buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)direct:[ \t]*([{][ \t]*[}]|null|~)([ \t]+#.*|[ \t]*)$/) {
+                            direct_idx = i
+                            direct_is_flow = 1
+                            if (i == 1) {
+                                match(buf[i], /^[ \t]*-[ \t]+/)
+                                direct_line_prefix = substr(buf[i], 1, RLENGTH)
+                                direct_col = RLENGTH
+                            } else {
+                                direct_line_prefix = substr(buf[i], 1, ws)
+                                direct_col = ws
+                            }
+                            direct_key_indent = spaces(direct_col)
+                            continue
+                        }
+                        if (buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)direct:([ \t]+#.*|[ \t]*)$/) {
+                            direct_idx = i
+                            direct_is_flow = 0
+                            in_direct_block = 1
+                            if (i == 1) {
+                                match(buf[i], /^[ \t]*-[ \t]+/)
+                                direct_line_prefix = substr(buf[i], 1, RLENGTH)
+                                direct_col = RLENGTH
+                            } else {
+                                direct_line_prefix = substr(buf[i], 1, ws)
+                                direct_col = ws
+                            }
+                            direct_key_indent = spaces(direct_col)
+                            continue
+                        }
+                        # Непустой inline-синтаксис вроде direct: {mode: 46} — отказываем fail-closed,
+                        # чтобы не дописать второй ключ direct: и не испортить YAML.
+                        if (buf[i] ~ /^([ \t]*-[ \t]+|[ \t]+)direct:[ \t]*[^ \t#]/) {
+                            abort_code = 2
+                            exit 2
+                        }
+                    }
+                    if (in_direct_block && ws > direct_col) {
+                        if (child_indent == "") {
+                            child_indent = substr(buf[i], 1, ws)
+                        }
+                        if (mode_idx == 0 && buf[i] ~ /^[ \t]+mode:[ \t]*/) {
+                            mode_idx = i
+                        }
+                    }
+                }
+
+                if (direct_idx > 0 && direct_is_flow) {
+                    # Кейс 2: direct: {} (в т.ч. - direct: {} на первой строке)
+                    for (i = 1; i <= last_code; i++) {
+                        if (i == direct_idx) {
+                            print direct_line_prefix "direct:"
+                            print direct_key_indent "  mode: 4"
+                        } else {
+                            print buf[i]
+                        }
+                    }
+                } else if (direct_idx > 0 && mode_idx > 0) {
+                    # Кейс 1: mode: уже есть внутри direct: — замена на месте
+                    for (i = 1; i <= last_code; i++) {
+                        if (i == mode_idx) {
+                            print substr(buf[i], 1, lead_ws_len(buf[i])) "mode: 4"
+                        } else {
+                            print buf[i]
+                        }
+                    }
+                } else if (direct_idx > 0) {
+                    # Кейс 3: блок direct: есть (например, bindIPv4/fastOpen), но mode: нет
+                    if (child_indent == "") child_indent = direct_key_indent "  "
+                    for (i = 1; i <= last_code; i++) {
+                        print buf[i]
+                        if (i == direct_idx) {
+                            print child_indent "mode: 4"
+                        }
+                    }
+                } else {
+                    # Кейс 4: элемента direct: нет — добавляем после последней значимой строки
+                    for (i = 1; i <= last_code; i++) print buf[i]
+                    print item_key_indent "direct:"
+                    print item_key_indent "  mode: 4"
+                }
+            }
+
+            for (j = last_code + 1; j <= item_n; j++) {
+                if (keep_trailing_outside) {
+                    out_trail[++out_trail_n] = buf[j]
+                } else {
+                    print buf[j]
+                }
+            }
+            item_n = 0
+        }
+        function close_outbounds() {
+            flush_item(1)
+            if (!found_direct) {
+                emit_new_direct(list_indent_str)
+            }
+            print_out_trail()
+            in_out = 0
+        }
+        /^outbounds:([ \t]+#.*|[ \t]*)$/ {
+            if (in_out) close_outbounds()
+            in_out = 1
+            list_indent = -1
+            list_indent_str = "  "
+            item_n = 0
+            out_trail_n = 0
+            found_direct = 0
+            print
+            next
+        }
+        /^outbounds:[ \t]*[[][ \t]*[]]([ \t]+#.*|[ \t]*)$/ {
+            if (in_out) close_outbounds()
+            in_out = 1
+            list_indent = -1
+            list_indent_str = "  "
+            item_n = 0
+            out_trail_n = 0
+            found_direct = 0
+            print "outbounds:"
+            next
+        }
+        /^[^ \t#]/ && !/^-[ \t]/ {
+            if (in_out) close_outbounds()
+            if (has_outbounds == 0 && !inserted_section && $0 ~ /^acl:([ \t]+#.*|[ \t]*)$/) {
+                print "outbounds:"
+                emit_new_direct("  ")
+                print ""
+                inserted_section = 1
+            }
+            print
+            next
+        }
+        in_out {
+            if ($0 ~ /^[ \t]*-[ \t]/) {
+                ws = lead_ws_len($0)
+                if (list_indent == -1) {
+                    list_indent = ws
+                    list_indent_str = substr($0, 1, ws)
+                    print_out_trail()
+                }
+                if (ws == list_indent) {
+                    flush_item(0)
+                    item_n = 1
+                    buf[1] = $0
+                    next
+                }
+            }
+            if (item_n > 0) {
+                item_n++
+                buf[item_n] = $0
+            } else {
+                out_trail[++out_trail_n] = $0
+            }
+            next
         }
         { print }
         END {
-            if (in_out && !inserted) {
-                print "  - name: direct"
-                print "    type: direct"
-                print "    direct:"
-                print "      mode: 46"
-            }
+            if (abort_code) exit abort_code
+            if (in_out) close_outbounds()
         }
-    ' "$file" > "$tmp"
+    ' "$file" > "$tmp" || [[ ! -s "$tmp" ]] || ! config_has_ipv4_direct_outbound "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
     replace_file_content "$file" "$tmp"
 }
 
@@ -563,7 +988,7 @@ set_google_mode_in_file() {
             replace_file_content "$file" "$tmp"
         fi
     done
-    ensure_ipv4_direct_outbound "$file"
+    ensure_ipv4_direct_outbound "$file" || return 1
     acl_dedupe "$file"
 }
 
@@ -611,8 +1036,14 @@ upgrade_config_file() {
         fi
     fi
     if ! config_has_ipv4_direct_outbound "$file"; then
-        ensure_ipv4_direct_outbound "$file"
-        echo "direct-ipv4-added"
+        local had_direct=false
+        config_has_direct_outbound "$file" && had_direct=true
+        ensure_ipv4_direct_outbound "$file" || return 1
+        if [[ "$had_direct" == true ]]; then
+            echo "direct-ipv4-strict"
+        else
+            echo "direct-ipv4-added"
+        fi
     fi
     if ! config_has_udp443_reject "$file"; then
         ensure_acl_base_rules "$file"
@@ -634,7 +1065,7 @@ upgrade_config_file() {
 
     # Если пользователь ранее выбрал прямой режим для Google, применим его и к новым доменам Google
     if [[ "$current_google_mode" == "direct" ]]; then
-        set_google_mode_in_file "$file" "direct"
+        set_google_mode_in_file "$file" "direct" || return 1
     fi
 
     local before after
@@ -666,7 +1097,7 @@ build_links() {
 
     printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
     printf 'standard\thy2://%s@%s:%s?%s#Hysteria2\n' "$password" "$ip" "$LISTEN_PORT" "$pinned"
-    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
+    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-UNSAFE-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
     printf 'official\thysteria2://%s@%s:%s/?%s#Hysteria2-Official\n' "$password" "$ip" "$ports" "$pinned"
 }
 
@@ -755,58 +1186,156 @@ apply_config_change() {
 healthcheck_script() {
     sed -e "s|__WARP_PORT__|${WARP_PORT}|g" \
         -e "s|__LOG__|${HEALTHCHECK_LOG}|g" \
+        -e "s|__LOCK_FILE__|${HEALTHCHECK_LOCK}|g" \
+        -e "s|__CONFIG__|${CONFIG}|g" \
         -e "s|__MAX_LINES__|${HEALTHCHECK_LOG_MAX_LINES}|g" \
         -e "s|__SERVICE__|${SERVICE}|g" \
-        -e "s|__WARP_SERVICE__|${WARP_SERVICE}|g" <<'EOF'
+        -e "s|__WARP_SERVICE__|${WARP_SERVICE}|g" \
+        -e "s|__WARP_TRACE_URL__|${WARP_TRACE_URL}|g" \
+        -e "s|__WARP_EGRESS_URL_1__|${WARP_EGRESS_URL_1}|g" \
+        -e "s|__WARP_EGRESS_URL_2__|${WARP_EGRESS_URL_2}|g" \
+        -e "s|__CONNECT_TIMEOUT__|${WARP_CONNECT_TIMEOUT_SEC}|g" \
+        -e "s|__MAX_TIME__|${WARP_MAX_TIME_SEC}|g" \
+        -e "s|__WARP_CLI_TIMEOUT__|${WARP_CLI_TIMEOUT_SEC}|g" <<'EOF'
 #!/bin/bash
 # vpn-healthcheck — ставится командой "vpn-admin install-healthcheck".
-# Проверяет службы и туннель WARP с 3 повторными попытками, чтобы
-# одиночный сетевой лаг не вызывал перезапуск warp-svc и слёт живых сессий.
+# Двухступенчатая проверка Hysteria 2 и WARP SOCKS5 (trace + внешний HTTPS)
+# с защитой от наложения cron через flock.
 set -uo pipefail
 
 LOG="__LOG__"
+LOCK_FILE="__LOCK_FILE__"
+CONFIG="__CONFIG__"
 MAX_LINES=__MAX_LINES__
 WARP_PORT=__WARP_PORT__
+WARP_TRACE_URL="__WARP_TRACE_URL__"
+WARP_EGRESS_URL_1="__WARP_EGRESS_URL_1__"
+WARP_EGRESS_URL_2="__WARP_EGRESS_URL_2__"
+CONNECT_TIMEOUT=__CONNECT_TIMEOUT__
+MAX_TIME=__MAX_TIME__
+WARP_CLI_TIMEOUT=__WARP_CLI_TIMEOUT__
 
-log() { echo "$(date '+%Y-%m-%d %H:%M:%S') | $*" >> "$LOG"; }
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    # Групповой редирект глушит только ошибку открытия FD 9, не отключая stderr всего скрипта.
+    if { exec 9>"$LOCK_FILE"; } 2>/dev/null; then
+        flock -n 9 || exit 0
+    fi
+fi
 
-warp_ok() {
-    local attempt trace
-    for attempt in 1 2 3; do
-        trace=$(curl -s -x "socks5h://127.0.0.1:${WARP_PORT}" --connect-timeout 5 --max-time 10 \
-            https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
-        [[ "$trace" == *"warp=on"* ]] && return 0
-        (( attempt < 3 )) && sleep 2
+log() {
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+    echo "$(date '+%Y-%m-%d %H:%M:%S') | $*" >> "$LOG"
+}
+
+format_reason() {
+    local reason="$1" rc="$2"
+    if (( rc != 0 )); then
+        printf 'reason=%s, curl_rc=%s' "$reason" "$rc"
+    else
+        printf 'reason=%s' "$reason"
+    fi
+}
+
+config_uses_warp() {
+    [[ -f "$CONFIG" ]] || return 1
+    grep -Eq '^([[:space:]]*-[[:space:]]+|[[:space:]]+)name:[[:space:]]*(warp_proxy|"warp_proxy"|'\''warp_proxy'\'')([[:space:]]+#.*|[[:space:]]*)$' "$CONFIG" \
+        || grep -Eq "^[[:space:]]+addr:[[:space:]]*(127\.0\.0\.1:${WARP_PORT}|\"127\.0\.0\.1:${WARP_PORT}\"|'127\.0\.0\.1:${WARP_PORT}')([[:space:]]+#.*|[[:space:]]*)$" "$CONFIG"
+}
+
+warp_egress_ok() {
+    local url code="" rc=0
+    for url in "$WARP_EGRESS_URL_1" "$WARP_EGRESS_URL_2"; do
+        code=""
+        rc=0
+        code=$(curl -s -o /dev/null -w "%{http_code}" -x "socks5h://127.0.0.1:${WARP_PORT}" \
+            --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+            "$url" 2>/dev/null) || rc=$?
+        if (( rc == 0 )) && [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+            return 0
+        fi
     done
     return 1
 }
 
-if ! systemctl is-active --quiet __SERVICE__; then
-    systemctl restart __SERVICE__
+LAST_REASON="ok"
+LAST_CURL_RC=0
+
+warp_ok() {
+    local attempts="${1:-3}" attempt trace="" trace_rc=0
+    for (( attempt = 1; attempt <= attempts; attempt++ )); do
+        LAST_REASON="ok"
+        LAST_CURL_RC=0
+        trace=""
+        trace_rc=0
+        trace=$(curl -s -x "socks5h://127.0.0.1:${WARP_PORT}" \
+            --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" \
+            "$WARP_TRACE_URL" 2>/dev/null) || trace_rc=$?
+        if (( trace_rc == 0 )); then
+            if [[ "$trace" == *"warp=on"* || "$trace" == *"warp=plus"* ]]; then
+                if warp_egress_ok; then
+                    return 0
+                fi
+                LAST_REASON="degraded"
+            else
+                LAST_REASON="warp_off"
+            fi
+        else
+            LAST_CURL_RC=$trace_rc
+            case "$trace_rc" in
+                7)  LAST_REASON="refused" ;;
+                28) LAST_REASON="timeout" ;;
+                97) LAST_REASON="proxy_error" ;;
+                *)  LAST_REASON="error" ;;
+            esac
+        fi
+        if (( attempt < attempts )); then
+            sleep 2
+        fi
+    done
+    return 1
+}
+
+run_warp_connect() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$WARP_CLI_TIMEOUT" warp-cli --accept-tos connect >/dev/null 2>&1 || true
+    else
+        warp-cli --accept-tos connect >/dev/null 2>&1 || true
+    fi
+}
+
+if ! systemctl is-active --quiet "__SERVICE__"; then
+    systemctl restart "__SERVICE__"
     log "Hysteria2 was down - restarted"
 fi
 
-if command -v warp-cli >/dev/null 2>&1 && ! warp_ok; then
-    warp-cli --accept-tos connect >/dev/null 2>&1 || true
+if command -v warp-cli >/dev/null 2>&1 && config_uses_warp && ! warp_ok 3; then
+    init_reason="$LAST_REASON"
+    init_curl_rc="$LAST_CURL_RC"
+    run_warp_connect
     sleep 5
-    if warp_ok; then
-        log "WARP reconnected softly"
+    if warp_ok 2; then
+        log "WARP reconnected softly ($(format_reason "$init_reason" "$init_curl_rc"))"
     else
-        systemctl restart __WARP_SERVICE__
+        systemctl restart "__WARP_SERVICE__"
         sleep 5
-        warp-cli --accept-tos connect >/dev/null 2>&1 || true
+        run_warp_connect
         sleep 5
-        if warp_ok; then
-            log "WARP recovered after warp-svc restart"
+        if warp_ok 2; then
+            log "WARP recovered after warp-svc restart ($(format_reason "$init_reason" "$init_curl_rc"))"
         else
-            log "WARP is DOWN (warp=off): sites from ACL are unavailable"
+            log "WARP is DOWN ($(format_reason "$LAST_REASON" "$LAST_CURL_RC")): sites from ACL are unavailable"
         fi
     fi
 fi
 
-# Ротация лога, чтобы он не рос бесконечно
+# Атомарная ротация лога, чтобы он не рос бесконечно
 if [[ -f "$LOG" ]] && (( $(wc -l < "$LOG") > MAX_LINES )); then
-    tail -n "$MAX_LINES" "$LOG" > "${LOG}.tmp" && mv "${LOG}.tmp" "$LOG"
+    if tmp_log=$(mktemp "$(dirname "$LOG")/.vpn-healthcheck.XXXXXX" 2>/dev/null); then
+        if ! tail -n "$MAX_LINES" "$LOG" > "$tmp_log" || ! mv "$tmp_log" "$LOG"; then
+            rm -f "$tmp_log"
+        fi
+    fi
 fi
 exit 0
 EOF
@@ -845,17 +1374,38 @@ show_status() {
         status_line "Hysteria 2:" "${RED}● ОСТАНОВЛЕН${NC}"
     fi
 
-    if systemctl is-active --quiet "$WARP_SERVICE" 2>/dev/null; then
+    if [[ -f "$CONFIG" ]] && config_uses_warp "$CONFIG"; then
+        local warp_status="error" warp_rc="0"
+        read -r warp_status warp_rc < <(warp_probe_details) || true
+        case "$warp_status" in
+            ok)          status_line "Cloudflare WARP:" "${GREEN}● АКТИВЕН${NC} (SOCKS5 127.0.0.1:${WARP_PORT}, warp=on/plus, внешний выход OK)" ;;
+            degraded)    status_line "Cloudflare WARP:" "${RED}● ЗАВИС / НЕТ ВНЕШНЕГО ВЫХОДА${NC} (warp=on/plus, но HTTPS через SOCKS5 не отвечает — ACL зависает!)" ;;
+            warp_off)    status_line "Cloudflare WARP:" "${RED}● ТУННЕЛЬ НЕ РАБОТАЕТ${NC} (warp=off — сайты из ACL недоступны)" ;;
+            timeout)     status_line "Cloudflare WARP:" "${RED}● ЗАВИС ПО ТАЙМАУТУ${NC} (SOCKS5 127.0.0.1:${WARP_PORT}, curl rc=28)" ;;
+            proxy_error) status_line "Cloudflare WARP:" "${RED}● ОШИБКА SOCKS5-ПРОКСИ${NC} (порт ${WARP_PORT} открыт, но WARP вернул ошибку, curl rc=97)" ;;
+            refused)     status_line "Cloudflare WARP:" "${RED}● ПОРТ ЗАКРЫТ${NC} (127.0.0.1:${WARP_PORT} не слушает, curl rc=7 — проверь ${WARP_SERVICE})" ;;
+            *)           status_line "Cloudflare WARP:" "${RED}● СБОЙ СОЕДИНЕНИЯ${NC} (SOCKS5 127.0.0.1:${WARP_PORT}, curl rc=${warp_rc})" ;;
+        esac
+    elif [[ -f "$CONFIG" ]]; then
+        status_line "Cloudflare WARP:" "${YELLOW}○ НЕ ИСПОЛЬЗУЕТСЯ${NC} (не настроен в конфиге Hysteria)"
+    elif systemctl is-active --quiet "$WARP_SERVICE" 2>/dev/null; then
         if warp_is_on; then
-            status_line "Cloudflare WARP:" "${GREEN}● АКТИВЕН${NC} (SOCKS5 127.0.0.1:${WARP_PORT}, warp=on)"
+            status_line "Cloudflare WARP:" "${GREEN}● АКТИВЕН${NC} (SOCKS5 127.0.0.1:${WARP_PORT}, warp=on/plus)"
         else
-            status_line "Cloudflare WARP:" "${RED}● ТУННЕЛЬ НЕ РАБОТАЕТ${NC} (warp=off — сайты из ACL недоступны)"
+            status_line "Cloudflare WARP:" "${RED}● ТУННЕЛЬ НЕ РАБОТАЕТ${NC} (warp=off — конфиг Hysteria не найден)"
         fi
     else
         status_line "Cloudflare WARP:" "${YELLOW}○ НЕ ИСПОЛЬЗУЕТСЯ${NC} (прямое подключение)"
     fi
 
     if [[ -f "$CONFIG" ]]; then
+        if config_has_ipv4_direct_outbound "$CONFIG"; then
+            status_line "Прямой выход:" "${GREEN}● ТОЛЬКО IPv4 (mode: 4)${NC}"
+        elif config_has_acl "$CONFIG"; then
+            status_line "Прямой выход:" "${YELLOW}⚠ возможен откат на IPv6${NC} — выполни: vpn-admin upgrade"
+        else
+            status_line "Прямой выход:" "${YELLOW}⚠ возможен откат на IPv6 (нет mode: 4)${NC} — переустанови через setup.sh"
+        fi
         if config_has_acl "$CONFIG"; then
             status_line "Smart ACL:" "${GREEN}● $(acl_list_domains "$CONFIG" | wc -l) доменов через WARP${NC}"
             if sniff_is_enabled "$CONFIG" && sniff_rewrite_is_enabled "$CONFIG"; then
@@ -866,7 +1416,11 @@ show_status() {
                 status_line "Sniffing:" "${YELLOW}● ВЫКЛЮЧЕН${NC} — выполни: vpn-admin upgrade"
             fi
             if [[ "$(get_google_mode "$CONFIG")" == "direct" ]]; then
-                status_line "Google / Antigravity:" "${GREEN}● НАПРЯМУЮ${NC} (чистый IPv4 сервера)"
+                if config_has_ipv4_direct_outbound "$CONFIG"; then
+                    status_line "Google / Antigravity:" "${GREEN}● НАПРЯМУЮ${NC} (строгий IPv4 сервера)"
+                else
+                    status_line "Google / Antigravity:" "${YELLOW}● НАПРЯМУЮ${NC} (через сервер — обнови до mode: 4)"
+                fi
             else
                 status_line "Google / Antigravity:" "${CYAN}● ЧЕРЕЗ WARP${NC} (сменить: vpn-admin google-mode direct)"
             fi
@@ -878,6 +1432,19 @@ show_status() {
         else
             status_line "5G / Мобильный тюнинг:" "${YELLOW}● ВЫКЛЮЧЕН${NC} — выполни: vpn-admin upgrade"
         fi
+    fi
+
+    local cron_text=""
+    cron_text=$(crontab -l 2>/dev/null || true)
+    if [[ "$cron_text" == *"vpn-healthcheck"* ]]; then
+        status_line "Healthcheck (cron):" "${GREEN}● АКТИВЕН${NC} (каждые 5 минут + flock)"
+    else
+        status_line "Healthcheck (cron):" "${YELLOW}○ НЕ НАСТРОЕН${NC} — выполни: vpn-admin install-healthcheck"
+    fi
+    if [[ -s "$HEALTHCHECK_LOG" ]]; then
+        local last_hc_line=""
+        last_hc_line=$(tail -n 1 "$HEALTHCHECK_LOG" 2>/dev/null || true)
+        [[ -n "$last_hc_line" ]] && status_line "Последний лог HC:" "${DIM}${last_hc_line}${NC}"
     fi
 
     local bbr_status
@@ -969,13 +1536,39 @@ show_link() {
     pass=$(get_auth_password "$CONFIG")
     pin=$(cert_pin "$CERT_FILE" || true)
 
+    if [[ -z "$pin" ]]; then
+        warn "Не удалось получить pinSHA256 сертификата — защита от подмены сервера (MITM) отключена во всех ссылках!"
+        echo ""
+    fi
+
     local label link
     while IFS=$'\t' read -r label link; do
         case "$label" in
-            porthop)  echo -e "  ${BOLD}1. Рекомендуемая для Wi-Fi и ПК (port hopping + sni + сертификат):${NC}" ;;
-            standard) echo -e "  ${BOLD}2. Стандартная (только порт ${LISTEN_PORT} — лучше для мобильных сетей 4G/5G РФ):${NC}" ;;
-            nopin)    echo -e "  ${BOLD}3. Если клиент не подключается по ссылкам 1–2 (без pinSHA256):${NC}" ;;
-            official) echo -e "  ${BOLD}4. Официальный формат Hysteria (порты в адресе):${NC}" ;;
+            porthop)
+                if [[ -n "$pin" ]]; then
+                    echo -e "  ${BOLD}1. Рекомендуемая для Wi-Fi и ПК (port hopping + sni + сертификат):${NC}"
+                else
+                    echo -e "  ${YELLOW}${BOLD}1. Рекомендуемая для Wi-Fi и ПК (port hopping + sni, ⚠ БЕЗ pinSHA256 — риск MITM!):${NC}"
+                fi
+                ;;
+            standard)
+                if [[ -n "$pin" ]]; then
+                    echo -e "  ${BOLD}2. Стандартная (только порт ${LISTEN_PORT} — лучше для мобильных сетей 4G/5G РФ):${NC}"
+                else
+                    echo -e "  ${YELLOW}${BOLD}2. Стандартная (только порт ${LISTEN_PORT}, ⚠ БЕЗ pinSHA256 — риск MITM!):${NC}"
+                fi
+                ;;
+            nopin)
+                echo -e "  ${YELLOW}${BOLD}3. ⚠ НЕБЕЗОПАСНО (без pinSHA256 — риск MITM / подмены сервера!):${NC}"
+                echo -e "  ${DIM}   Только для временной диагностики, если клиент не поддерживает pinSHA256 (сертификат не проверяется).${NC}"
+                ;;
+            official)
+                if [[ -n "$pin" ]]; then
+                    echo -e "  ${BOLD}4. Официальный формат Hysteria (порты в адресе):${NC}"
+                else
+                    echo -e "  ${YELLOW}${BOLD}4. Официальный формат Hysteria (⚠ БЕЗ pinSHA256 — риск MITM!):${NC}"
+                fi
+                ;;
             *)        echo -e "  ${BOLD}${label}:${NC}" ;;
         esac
         echo -e "  ${CYAN}${link}${NC}\n"
@@ -1010,8 +1603,12 @@ test_ai() {
 
     local trace
     trace=$(warp_trace)
-    if [[ "$trace" != *"warp=on"* ]]; then
-        warn "Cloudflare WARP не активен на 127.0.0.1:${WARP_PORT} — трафик идёт напрямую с IP сервера"
+    if ! trace_has_warp "$trace"; then
+        if [[ -f "$CONFIG" ]] && config_uses_warp "$CONFIG"; then
+            warn "Cloudflare WARP не активен на 127.0.0.1:${WARP_PORT} — домены из Smart ACL зависают/недоступны!"
+        else
+            warn "Cloudflare WARP не активен на 127.0.0.1:${WARP_PORT} (WARP не настроен в конфиге)"
+        fi
         pause
         return 1
     fi
@@ -1356,7 +1953,8 @@ upgrade_config() {
             sniff-added)            echo "    • включить sniffing с rewriteDomain: true (для TUN-клиентов)" ;;
             sniff-enabled)          echo "    • включить выключенный sniffing (enable: false → true)" ;;
             sniff-rewrite-enabled)  echo "    • включить rewriteDomain: true в sniffing" ;;
-            direct-ipv4-added)      echo "    • добавить приоритет IPv4 (mode: 46) для прямого выхода" ;;
+            direct-ipv4-added)      echo "    • добавить строгий IPv4-only (mode: 4) для прямого выхода (без утечки IPv6)" ;;
+            direct-ipv4-strict)     echo "    • перевести прямой выход в строгий IPv4-only (mode: 4 вместо mode: 46 / auto)" ;;
             udp443-reject-added)    echo "    • добавить блокировку внешнего UDP 443 (принудительный TCP 443 для WARP)" ;;
             ru-direct-added)        echo "    • добавить прямое правило для доменов .ru / .su / .рф" ;;
             domain-added)           echo "    • добавить домен: ${value}" ;;

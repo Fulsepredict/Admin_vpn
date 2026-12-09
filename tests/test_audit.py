@@ -139,6 +139,14 @@ def to_bash_path(path):
     return Path(path).as_posix()
 
 
+def to_bash_path_for_path_var(path):
+    """Путь каталога для подстановки в PATH="$MOCK_BIN:$PATH" внутри Git Bash."""
+    posix = to_bash_path(path)
+    if os.name == "nt" and len(posix) >= 2 and posix[1] == ":":
+        return "/" + posix[0].lower() + posix[2:]
+    return posix
+
+
 def bash(script, source=ADMIN, env=None, check=True):
     """Выполнить фрагмент bash после `source <скрипт>`. Возвращает CompletedProcess."""
     full_env = dict(os.environ)
@@ -284,7 +292,7 @@ def rendered_config_with_warp_is_valid_and_complete():
     assert parsed["outbounds"][0] == {"name": "warp_proxy", "type": "socks5",
                                       "socks5": {"addr": "127.0.0.1:40000"}}
     assert parsed["outbounds"][1] == {"name": "direct", "type": "direct",
-                                      "direct": {"mode": 46}}
+                                      "direct": {"mode": 4}}
     rules = acl_rules(parsed)
     assert rules[0] == "reject(all, udp/443)", "Первым правилом должен быть запрет внешнего QUIC udp/443"
     assert "direct(suffix:ru)" in rules and "direct(suffix:xn--p1ai)" in rules
@@ -296,7 +304,8 @@ def rendered_config_with_warp_is_valid_and_complete():
 @test
 def rendered_config_without_warp_has_no_acl():
     parsed = yaml.safe_load(bash('render_config "TestPass_123" false', source=SETUP).stdout)
-    assert "acl" not in parsed and "outbounds" not in parsed and "sniff" not in parsed
+    assert "acl" not in parsed and "sniff" not in parsed
+    assert parsed["outbounds"] == [{"name": "direct", "type": "direct", "direct": {"mode": 4}}]
     assert parsed["auth"]["password"] == "TestPass_123"
     assert parsed["ignoreClientBandwidth"] is True
     assert parsed["quic"]["disablePathMTUDiscovery"] is True
@@ -323,6 +332,7 @@ def links_identical_in_both_scripts_and_well_formed():
     assert links["standard"] == ("hy2://Pass_word-123@203.0.113.7:443?insecure=1&sni=bing.com&alpn=h3"
                                  "&pinSHA256=ab12cd#Hysteria2")
     assert "pinSHA256" not in links["nopin"] and "sni=bing.com" in links["nopin"]
+    assert links["nopin"].endswith("#Hysteria2-PortHop-UNSAFE-NoPin")
     assert links["official"].startswith("hysteria2://Pass_word-123@203.0.113.7:443,20000-50000/?insecure=1&sni=bing.com")
 
 
@@ -526,6 +536,8 @@ def upgrade_fixes_legacy_live_config():
         assert parsed["quic"]["disablePathMTUDiscovery"] is True
         assert parsed["sniff"]["enable"] is True
         assert parsed["sniff"]["rewriteDomain"] is True
+        direct_obs = [ob for ob in parsed["outbounds"] if ob.get("name") == "direct"]
+        assert len(direct_obs) == 1 and str(direct_obs[0]["direct"]["mode"]) == "4"
         rules = acl_rules(parsed)
         assert rules[0] == "reject(all, udp/443)"
         assert "direct(suffix:ru)" in rules
@@ -607,11 +619,532 @@ def generated_password_is_safe():
 def healthcheck_script_is_valid_and_checks_warp_tunnel_with_retries():
     script = bash("healthcheck_script").stdout
     assert "__" not in script, "остались незаменённые плейсхолдеры"
-    assert 'WARP_PORT=40000' in script and "warp=on" in script
-    assert "for attempt in 1 2 3" in script, "healthcheck должен делать 3 попытки перед рестартом"
+    assert 'WARP_PORT=40000' in script and "warp=on" in script and "warp=plus" in script
+    assert "warp_ok 3" in script and "warp_ok 2" in script, "healthcheck должен делать 3 первичные и 2 повторные попытки"
+    assert "command -v flock" in script and '{ exec 9>"$LOCK_FILE"; } 2>/dev/null' in script
+    assert "connectivitycheck.gstatic.com/generate_204" in script
+    assert "detectportal.firefox.com/success.txt" in script
     assert "tail -n" in script, "нет ротации лога"
     with TempConfig(script) as tmp:
         bash(f'bash -n "{tmp.bash_path}"', source=None)
+        shellcheck = find_shellcheck()
+        assert shellcheck, "shellcheck не найден (укажи SHELLCHECK_BIN)"
+        proc = subprocess.run([shellcheck, "-S", "style", tmp.path],
+                              cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert proc.returncode == 0, f"shellcheck нашёл проблемы в healthcheck:\n{proc.stdout}{proc.stderr}"
+
+
+@test
+def upgrade_migrates_direct_mode_46_to_4_without_duplicating_outbound():
+    fresh = bash('render_config "TestPass_123" true', source=SETUP).stdout
+    with_mode_46 = fresh.replace("      mode: 4\n", "      mode: 46\n", 1)
+    assert "mode: 46" in with_mode_46
+    with TempConfig(with_mode_46) as cfg:
+        env = {"CFG": cfg.bash_path}
+        out = bash('upgrade_config_file "$CFG"', env=env).stdout
+        assert "direct-ipv4-strict" in out and "direct-ipv4-added" not in out, out
+        parsed = cfg.yaml()
+        direct_obs = [ob for ob in parsed["outbounds"] if ob.get("name") == "direct"]
+        assert len(direct_obs) == 1, f"дубликат direct outbound: {parsed['outbounds']}"
+        assert direct_obs[0]["direct"]["mode"] == 4
+        snapshot = cfg.read()
+        again = bash('upgrade_config_file "$CFG"', env=env).stdout
+        assert again.strip() == "" and cfg.read() == snapshot
+
+    # set_google_mode_in_file на конфиге с mode: 46 также переводит в mode: 4 без дубля
+    with TempConfig(with_mode_46) as cfg:
+        env = {"CFG": cfg.bash_path}
+        bash('set_google_mode_in_file "$CFG" "direct"', env=env)
+        parsed = cfg.yaml()
+        direct_obs = [ob for ob in parsed["outbounds"] if ob.get("name") == "direct"]
+        assert len(direct_obs) == 1 and direct_obs[0]["direct"]["mode"] == 4
+
+
+@test
+def ensure_ipv4_direct_outbound_edge_cases_matrix():
+    base_head = "listen: :443\n\n"
+    base_acl = "\n# Smart ACL\nacl:\n  inline:\n    - direct(all)\n"
+
+    def assert_migrates_cleanly(title, content, extra_check=None):
+        with TempConfig(content) as cfg:
+            env = {"CFG": cfg.bash_path}
+            bash('ensure_ipv4_direct_outbound "$CFG"', env=env)
+            parsed = cfg.yaml()
+            assert "outbounds" in parsed and isinstance(parsed["outbounds"], list), f"{title}: нет outbounds"
+            direct_obs = [ob for ob in parsed["outbounds"] if ob.get("name") == "direct"]
+            assert len(direct_obs) == 1, f"{title}: ожидался 1 direct outbound, получено {direct_obs}"
+            assert str(direct_obs[0]["direct"]["mode"]) == "4", f"{title}: mode != 4: {direct_obs[0]}"
+            assert bash('config_has_ipv4_direct_outbound "$CFG"', env=env, check=False).returncode == 0, title
+            if extra_check:
+                extra_check(parsed, cfg.read())
+            # Повторный запуск строго идемпотентен
+            snapshot = cfg.read()
+            bash('ensure_ipv4_direct_outbound "$CFG"', env=env)
+            assert cfg.read() == snapshot, f"{title}: повторный запуск изменил файл"
+
+    # 1. direct: с bindIPv4 и fastOpen без mode: (2-пробельный и 4-пробельный отступы)
+    for indent_label, child_ws in (("2-space", "      "), ("4-space", "        ")):
+        assert_migrates_cleanly(
+            f"direct with bindIPv4 ({indent_label})",
+            base_head + (
+                "outbounds:\n"
+                "  - name: warp_proxy\n"
+                "    type: socks5\n"
+                "    socks5:\n"
+                "      addr: 127.0.0.1:40000\n"
+                "  - name: direct\n"
+                "    type: direct\n"
+                "    direct:\n"
+                f"{child_ws}bindIPv4: 203.0.113.7\n"
+                f"{child_ws}fastOpen: true\n"
+            ) + base_acl,
+            lambda p, _t: (
+                p["outbounds"][1]["direct"]["bindIPv4"] == "203.0.113.7"
+                and p["outbounds"][1]["direct"]["fastOpen"] is True
+            ) or (_ for _ in ()).throw(AssertionError("потеряны bindIPv4/fastOpen")),
+        )
+
+    # 2. direct: {} / null / ~ (вложенный) и - direct: {} на первой строке indentless-списка
+    for empty_direct in ("{}", "null", "~"):
+        assert_migrates_cleanly(
+            f"nested direct: {empty_direct}",
+            base_head + f"outbounds:\n  - name: direct\n    type: direct\n    direct: {empty_direct}\n" + base_acl,
+        )
+    assert_migrates_cleanly(
+        "first-line - direct: {}",
+        base_head + "outbounds:\n- direct: {}\n  name: direct\n  type: direct\n" + base_acl,
+    )
+
+    # Непустой inline-маппинг direct: {mode: 46} — fail-closed (ошибка без порчи и без дубля ключа direct:)
+    inline_flow_cfg = base_head + "outbounds:\n  - name: direct\n    type: direct\n    direct: {mode: 46}\n" + base_acl
+    with TempConfig(inline_flow_cfg) as cfg:
+        proc = bash('ensure_ipv4_direct_outbound "$CFG"', env={"CFG": cfg.bash_path}, check=False)
+        assert proc.returncode != 0, "inline flow direct: {mode: 46} должен отклоняться fail-closed"
+        assert cfg.read() == inline_flow_cfg, "при отказе fail-closed файл не должен изменяться"
+
+    # 3. Кавычки ("46", '46', "4", '4'), inline-комментарии и невалидный mode: 4#comment
+    for val in ('"46"', "'46'", '46 # old', '4#comment', 'auto'):
+        assert_migrates_cleanly(
+            f"mode value {val}",
+            base_head + f"outbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: {val}\n" + base_acl,
+        )
+    for valid_val in ('"4"', "'4'", '4 # ipv4'):
+        with TempConfig(
+            base_head + f"outbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: {valid_val}\n"
+        ) as cfg:
+            assert bash('config_has_ipv4_direct_outbound "$CFG"', env={"CFG": cfg.bash_path}, check=False).returncode == 0
+
+    # 4. Закомментированный # mode: 4 над mode: 46 + username: direct внутри socks5
+    assert_migrates_cleanly(
+        "commented # mode: 4 and username: direct",
+        base_head + (
+            "outbounds:\n"
+            "  - name: warp_proxy\n"
+            "    type: socks5\n"
+            "    socks5:\n"
+            "      addr: 127.0.0.1:40000\n"
+            "      username: direct\n"
+            "  - name: direct\n"
+            "    type: direct\n"
+            "    direct:\n"
+            "      # mode: 4\n"
+            "      mode: 46\n"
+        ) + base_acl,
+        lambda p, t: (
+            p["outbounds"][0]["socks5"]["username"] == "direct" and "# mode: 4" in t
+        ) or (_ for _ in ()).throw(AssertionError("сломан username или комментарий")),
+    )
+
+    # 5. Обратный порядок ключей (- type: direct перед name: direct) и type: direct после блока direct:
+    assert_migrates_cleanly(
+        "reversed key order + sibling after direct block",
+        base_head + (
+            "outbounds:\n"
+            "  - type: direct\n"
+            "    name: direct\n"
+            "    direct:\n"
+            "      mode: 46\n"
+            "  - name: warp_proxy\n"
+            "    type: socks5\n"
+            "    socks5:\n"
+            "      addr: 127.0.0.1:40000\n"
+        ) + base_acl,
+    )
+    assert_migrates_cleanly(
+        "type after direct block",
+        base_head + (
+            "outbounds:\n"
+            "  - name: direct\n"
+            "    direct:\n"
+            "      bindIPv4: 203.0.113.7\n"
+            "    type: direct\n"
+        ) + base_acl,
+    )
+
+    # 6. Indentless block sequence (с direct и без direct) + 4-пробельный список без direct
+    assert_migrates_cleanly(
+        "indentless with direct",
+        base_head + (
+            "outbounds:\n"
+            "- name: warp_proxy\n"
+            "  type: socks5\n"
+            "  socks5:\n"
+            "    addr: 127.0.0.1:40000\n"
+            "- name: direct\n"
+            "  type: direct\n"
+            "  direct:\n"
+            "    mode: 46\n"
+        ) + base_acl,
+    )
+    assert_migrates_cleanly(
+        "indentless without direct",
+        base_head + "outbounds:\n- name: warp_proxy\n  type: socks5\n  socks5:\n    addr: 127.0.0.1:40000\n" + base_acl,
+    )
+    assert_migrates_cleanly(
+        "4-space outbounds list without direct",
+        base_head + (
+            "outbounds:\n"
+            "    - name: warp_proxy\n"
+            "      type: socks5\n"
+            "      socks5:\n"
+            "        addr: 127.0.0.1:40000\n"
+        ) + base_acl,
+    )
+
+    # 7. Посторонний custom_direct_other не задет
+    assert_migrates_cleanly(
+        "custom_direct_other untouched",
+        base_head + (
+            "outbounds:\n"
+            "  - name: custom_direct_other\n"
+            "    type: direct\n"
+            "    direct:\n"
+            "      mode: 64\n"
+        ) + base_acl,
+        lambda p, _t: (
+            any(ob["name"] == "custom_direct_other" and ob["direct"]["mode"] == 64 for ob in p["outbounds"])
+        ) or (_ for _ in ()).throw(AssertionError("задет custom_direct_other")),
+    )
+
+    # 8. outbounds: [] + комментарий # Smart ACL остаётся перед acl:
+    assert_migrates_cleanly(
+        "outbounds: [] preserves trailing comment",
+        base_head + "outbounds: []\n\n# Smart ACL\nacl:\n  inline:\n    - direct(all)\n",
+        lambda _p, t: (
+            t.index("mode: 4") < t.index("# Smart ACL") < t.index("acl:")
+        ) or (_ for _ in ()).throw(AssertionError("комментарий # Smart ACL смещён")),
+    )
+
+    # 9. acl: ВЫШЕ outbounds: (как в yaml.safe_dump(..., sort_keys=True)) — без дубля outbounds:
+    sorted_yaml = yaml.safe_dump({
+        "listen": ":443",
+        "acl": {"inline": ["direct(all)"]},
+        "outbounds": [
+            {"name": "warp_proxy", "type": "socks5", "socks5": {"addr": "127.0.0.1:40000"}},
+            {"name": "direct", "type": "direct", "direct": {"mode": 46}},
+        ],
+    }, sort_keys=True)
+    assert sorted_yaml.index("acl:") < sorted_yaml.index("outbounds:")
+    assert_migrates_cleanly(
+        "acl above outbounds (yaml.safe_dump)",
+        sorted_yaml,
+        lambda p, t: (
+            t.count("\noutbounds:") + (1 if t.startswith("outbounds:") else 0) == 1
+            and any(ob["name"] == "warp_proxy" for ob in p["outbounds"])
+        ) or (_ for _ in ()).throw(AssertionError("продублирован outbounds: или потерян warp_proxy")),
+    )
+
+    # 10. Однострочный элемент с 3 пробелами после '-' без других ключей
+    assert_migrates_cleanly(
+        "single-line extra spaces after dash",
+        base_head + "outbounds:\n  -   name: direct\n" + base_acl,
+    )
+
+    # 11. acl: без outbounds: вообще
+    assert_migrates_cleanly(
+        "acl without outbounds",
+        base_head + "acl:\n  inline:\n    - direct(all)\n",
+    )
+
+
+@test
+def warp_probe_classification_and_mocked_egress():
+    # Прямая проверка classify_warp_probe на всех 7 исходах
+    cases = [
+        ("0", "warp=on", "0", "ok"),
+        ("0", "warp=plus", "0", "ok"),
+        ("0", "warp=on", "1", "degraded"),
+        ("0", "warp=off", "0", "warp_off"),
+        ("7", "", "1", "refused"),
+        ("28", "", "1", "timeout"),
+        ("97", "", "1", "proxy_error"),
+        ("56", "", "1", "error"),
+    ]
+    for rc, body, egress, expected in cases:
+        got = bash('classify_warp_probe "$RC" "$BODY" "$EGRESS"',
+                   env={"RC": rc, "BODY": body, "EGRESS": egress}).stdout.strip()
+        assert got == expected, f"classify_warp_probe({rc}, {body!r}, {egress}) -> {got!r} != {expected!r}"
+
+    # Проверка config_uses_warp на краевых конфигах
+    warp_true_configs = [
+        "outbounds:\n  - name: warp_proxy   \n",
+        "outbounds:\n- name: warp_proxy\n",
+        "outbounds:\n  - type: socks5\n    name: 'warp_proxy' # comment\n",
+        "outbounds:\n  - name: other\n    socks5:\n      addr: 127.0.0.1:40000   \n",
+    ]
+    warp_false_configs = [
+        "outbounds:\n  # - name: warp_proxy\n  - name: direct\n",
+        "outbounds:\n  -name: warp_proxy\n",
+        "outbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: 4\n",
+    ]
+    for text in warp_true_configs:
+        with TempConfig(text) as cfg:
+            assert bash('config_uses_warp "$CFG"', env={"CFG": cfg.bash_path}, check=False).returncode == 0, text
+    for text in warp_false_configs:
+        with TempConfig(text) as cfg:
+            assert bash('config_uses_warp "$CFG"', env={"CFG": cfg.bash_path}, check=False).returncode != 0, text
+
+    # Мок curl во временном MOCK_BIN (проверка реального warp_probe_details)
+    with tempfile.TemporaryDirectory() as tmp:
+        mock_bin = Path(tmp) / "bin"
+        mock_bin.mkdir()
+        call_log = Path(tmp) / "curl.calls"
+        fake_curl = mock_bin / "curl"
+        fake_curl.write_text(
+            "#!/bin/bash\n"
+            'url="${!#}"\n'
+            'echo "$url" >> "$MOCK_CALL_LOG"\n'
+            'case "$url" in\n'
+            '  *cdn-cgi/trace*)\n'
+            '    [[ -n "${MOCK_TRACE_BODY:-}" ]] && printf "%s\\n" "$MOCK_TRACE_BODY"\n'
+            '    exit "${MOCK_TRACE_RC:-0}"\n'
+            '    ;;\n'
+            '  *gstatic.com/generate_204*)\n'
+            '    printf "%s" "${MOCK_P1_CODE:-204}"\n'
+            '    exit "${MOCK_P1_RC:-0}"\n'
+            '    ;;\n'
+            '  *detectportal.firefox.com*)\n'
+            '    printf "%s" "${MOCK_P2_CODE:-200}"\n'
+            '    exit "${MOCK_P2_RC:-0}"\n'
+            '    ;;\n'
+            'esac\n'
+            'exit 1\n',
+            encoding="utf-8", newline="\n",
+        )
+        fake_curl.chmod(0o755)
+        mock_dir = to_bash_path_for_path_var(mock_bin)
+
+        def run_probe(extra_env):
+            if call_log.exists():
+                call_log.unlink()
+            env = {"MOCK_BIN": mock_dir, "MOCK_CALL_LOG": to_bash_path(call_log)}
+            env.update(extra_env)
+            out = bash('PATH="$MOCK_BIN:$PATH"; warp_probe_details', env=env).stdout.strip()
+            calls = call_log.read_text(encoding="utf-8").splitlines() if call_log.exists() else []
+            return out, calls
+
+        # 1) ok (warp=on + 1-й probe 204 без вызова 2-го)
+        out, calls = run_probe({"MOCK_TRACE_BODY": "warp=on", "MOCK_P1_CODE": "204"})
+        assert out == "ok 0" and len(calls) == 2 and not any("firefox" in c for c in calls), (out, calls)
+        # 2) ok (warp=plus)
+        out, _ = run_probe({"MOCK_TRACE_BODY": "warp=plus", "MOCK_P1_CODE": "204"})
+        assert out == "ok 0", out
+        # 3) ok (1-й probe 500 -> резервный 2-й probe 200)
+        out, calls = run_probe({"MOCK_TRACE_BODY": "warp=on", "MOCK_P1_CODE": "500", "MOCK_P2_CODE": "200"})
+        assert out == "ok 0" and len(calls) == 3 and any("firefox" in c for c in calls), (out, calls)
+        # 4) degraded (warp=on, но оба probe таймаут/000)
+        out, calls = run_probe({"MOCK_TRACE_BODY": "warp=on", "MOCK_P1_CODE": "000", "MOCK_P1_RC": "28",
+                                "MOCK_P2_CODE": "000", "MOCK_P2_RC": "28"})
+        assert out == "degraded 0" and len(calls) == 3, (out, calls)
+        # 5) warp_off (внешние зонды не дёргаются)
+        out, calls = run_probe({"MOCK_TRACE_BODY": "warp=off"})
+        assert out == "warp_off 0" and len(calls) == 1, (out, calls)
+        # 6) Коды возврата curl: 7, 28, 97, 56
+        for rc, expected in (("7", "refused 7"), ("28", "timeout 28"), ("97", "proxy_error 97"), ("56", "error 56")):
+            out, calls = run_probe({"MOCK_TRACE_RC": rc})
+            assert out == expected and len(calls) == 1, (rc, out, calls)
+
+
+@test
+def healthcheck_script_runtime_behavior_with_mocks():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        mock_bin = tmp_path / "bin"
+        mock_bin.mkdir()
+        actions_log = tmp_path / "actions.log"
+        hc_log = tmp_path / "healthcheck.log"
+        hc_lock = tmp_path / "healthcheck.lock"
+        hc_script_path = tmp_path / "vpn-healthcheck.sh"
+        cfg_warp = tmp_path / "config_warp.yaml"
+        cfg_nowarp = tmp_path / "config_nowarp.yaml"
+        cfg_commented = tmp_path / "config_commented.yaml"
+        state_file = tmp_path / "warp.reconnected"
+
+        cfg_warp.write_text(
+            "outbounds:\n  - name: warp_proxy\n    type: socks5\n    socks5:\n      addr: 127.0.0.1:40000\n",
+            encoding="utf-8", newline="\n",
+        )
+        cfg_nowarp.write_text(
+            "outbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: 4\n",
+            encoding="utf-8", newline="\n",
+        )
+        cfg_commented.write_text(
+            "outbounds:\n  # - name: warp_proxy\n  - name: direct\n    type: direct\n    direct:\n      mode: 4\n",
+            encoding="utf-8", newline="\n",
+        )
+
+        def write_mock(name, body):
+            p = mock_bin / name
+            p.write_text("#!/bin/bash\n" + body, encoding="utf-8", newline="\n")
+            p.chmod(0o755)
+            return p
+
+        write_mock("sleep", "exit 0\n")
+        write_mock("timeout", 'echo "timeout $*" >> "$MOCK_ACTIONS"\nshift\nexec "$@"\n')
+        write_mock("systemctl", 'echo "systemctl $*" >> "$MOCK_ACTIONS"\nexit 0\n')
+        write_mock(
+            "warp-cli",
+            'echo "warp-cli $*" >> "$MOCK_ACTIONS"\n'
+            'if [[ "${MOCK_RECOVER_ON_CONNECT:-0}" == "1" ]]; then : > "$MOCK_STATE_FILE"; fi\n'
+            'exit 0\n',
+        )
+        write_mock(
+            "curl",
+            'url="${!#}"\n'
+            'echo "curl $url" >> "$MOCK_ACTIONS"\n'
+            'if [[ -f "$MOCK_STATE_FILE" ]]; then\n'
+            '  case "$url" in\n'
+            '    *cdn-cgi/trace*) echo "warp=on"; exit 0 ;;\n'
+            '    *) printf "204"; exit 0 ;;\n'
+            '  esac\n'
+            'fi\n'
+            'case "$url" in\n'
+            '  *cdn-cgi/trace*)\n'
+            '    [[ -n "${MOCK_TRACE_BODY:-}" ]] && printf "%s\\n" "$MOCK_TRACE_BODY"\n'
+            '    exit "${MOCK_TRACE_RC:-0}"\n'
+            '    ;;\n'
+            '  *)\n'
+            '    printf "%s" "${MOCK_EGRESS_CODE:-204}"\n'
+            '    exit "${MOCK_EGRESS_RC:-0}"\n'
+            '    ;;\n'
+            'esac\n',
+        )
+
+        mock_dir = to_bash_path_for_path_var(mock_bin)
+
+        def run_hc(cfg_file, extra_env=None, flock_busy=False):
+            for f in (actions_log, hc_log, state_file):
+                if f.exists():
+                    f.unlink()
+            flock_mock = mock_bin / "flock"
+            if flock_busy:
+                write_mock("flock", 'echo "flock $*" >> "$MOCK_ACTIONS"\nexit 1\n')
+            elif flock_mock.exists():
+                flock_mock.unlink()
+
+            gen_env = {
+                "VPN_ADMIN_CONFIG": to_bash_path(cfg_file),
+                "VPN_ADMIN_HEALTHCHECK_LOG": to_bash_path(hc_log),
+                "VPN_ADMIN_HEALTHCHECK_LOCK": to_bash_path(hc_lock),
+            }
+            generated = bash("healthcheck_script", env=gen_env).stdout
+            hc_script_path.write_text(generated, encoding="utf-8", newline="\n")
+            hc_script_path.chmod(0o755)
+
+            run_env = {
+                "MOCK_BIN": mock_dir,
+                "MOCK_ACTIONS": to_bash_path(actions_log),
+                "MOCK_STATE_FILE": to_bash_path(state_file),
+            }
+            if extra_env:
+                run_env.update(extra_env)
+            proc = bash(f'PATH="$MOCK_BIN:$PATH"; bash "{to_bash_path(hc_script_path)}"',
+                        source=None, env=run_env)
+            actions = actions_log.read_text(encoding="utf-8").splitlines() if actions_log.exists() else []
+            log_text = hc_log.read_text(encoding="utf-8") if hc_log.exists() else ""
+            return proc.returncode, actions, log_text
+
+        # Сценарий A (ok): warp-cli и systemctl restart НЕ вызываются (только systemctl is-active)
+        rc, actions, log_text = run_hc(cfg_warp, {"MOCK_TRACE_BODY": "warp=on", "MOCK_EGRESS_CODE": "204"})
+        assert rc == 0 and log_text == ""
+        assert any(a.startswith("systemctl is-active") for a in actions)
+        assert not any(a.startswith("systemctl restart") or a.startswith("warp-cli") for a in actions), actions
+
+        # Сценарий B (degraded -> мягкое восстановление): ровно 3 первичных попытки + reason=degraded
+        rc, actions, log_text = run_hc(
+            cfg_warp,
+            {"MOCK_TRACE_BODY": "warp=on", "MOCK_EGRESS_CODE": "000", "MOCK_EGRESS_RC": "28",
+             "MOCK_RECOVER_ON_CONNECT": "1"},
+        )
+        assert rc == 0
+        connect_idx = next(i for i, a in enumerate(actions) if a.startswith("warp-cli "))
+        primary_traces = [a for a in actions[:connect_idx] if "cdn-cgi/trace" in a]
+        assert len(primary_traces) == 3, f"ожидалось 3 первичных попытки, было {len(primary_traces)}"
+        assert any(a.startswith("timeout 15 warp-cli") for a in actions), actions
+        assert not any(a.startswith("systemctl restart") for a in actions), actions
+        assert "WARP reconnected softly (reason=degraded)" in log_text, log_text
+
+        # Сценарий C (конфиг без WARP и конфиг с закомментированным # warp_proxy): curl и warp-cli не вызываются
+        for cfg_f in (cfg_nowarp, cfg_commented):
+            rc, actions, log_text = run_hc(cfg_f, {"MOCK_TRACE_RC": "7"})
+            assert rc == 0 and log_text == ""
+            assert not any(a.startswith("curl ") or a.startswith("warp-cli ") for a in actions), actions
+
+        # Сценарий D (занятый flock -> мок возвращает 1): мгновенный выход без curl и systemctl
+        rc, actions, log_text = run_hc(cfg_warp, {"MOCK_TRACE_RC": "7"}, flock_busy=True)
+        assert rc == 0 and log_text == ""
+        assert not any(a.startswith("curl ") or a.startswith("systemctl ") for a in actions), actions
+
+        # Сценарий E (совпадение классификации warp_probe_details и healthcheck_script)
+        parity_cases = [
+            ({"MOCK_TRACE_RC": "7"}, "refused 7", "reason=refused, curl_rc=7"),
+            ({"MOCK_TRACE_RC": "28"}, "timeout 28", "reason=timeout, curl_rc=28"),
+            ({"MOCK_TRACE_RC": "97"}, "proxy_error 97", "reason=proxy_error, curl_rc=97"),
+            ({"MOCK_TRACE_RC": "56"}, "error 56", "reason=error, curl_rc=56"),
+            ({"MOCK_TRACE_BODY": "warp=off"}, "warp_off 0", "reason=warp_off"),
+            ({"MOCK_TRACE_BODY": "warp=on", "MOCK_EGRESS_CODE": "000", "MOCK_EGRESS_RC": "28"},
+             "degraded 0", "reason=degraded"),
+        ]
+        for case_env, expected_probe, expected_reason in parity_cases:
+            probe_env = {
+                "MOCK_BIN": mock_dir,
+                "MOCK_ACTIONS": to_bash_path(actions_log),
+                "MOCK_STATE_FILE": to_bash_path(state_file),
+            }
+            probe_env.update(case_env)
+            if state_file.exists():
+                state_file.unlink()
+            got_probe = bash('PATH="$MOCK_BIN:$PATH"; warp_probe_details', env=probe_env).stdout.strip()
+            assert got_probe == expected_probe, (case_env, got_probe, expected_probe)
+            _, _, log_text = run_hc(cfg_warp, case_env)
+            assert f"WARP is DOWN ({expected_reason})" in log_text, (expected_reason, log_text)
+
+
+@test
+def mitm_warnings_present_for_nopin_and_missing_pin():
+    for name in (SETUP, ADMIN, "README.md"):
+        content = read_text(name)
+        assert "MITM" in content and "UNSAFE-NoPin" in content, f"{name}: нет предупреждения о MITM для nopin"
+
+    # Офлайн-проверка print_summary (setup.sh) при пустом pin — пост-source присваивания под set -u
+    setup_out = bash(
+        'VPN_PASSWORD="TestPass_123"; HYSTERIA_CERT="/nonexistent"; SETUP_LOG="/dev/null"; '
+        'get_public_ip() { echo 203.0.113.7; }; print_summary',
+        source=SETUP,
+    ).stdout
+    assert "MITM" in setup_out and "БЕЗ pinSHA256" in setup_out, setup_out
+    assert "закреплённый сертификат" not in setup_out, "print_summary соврал про закреплённый сертификат при пустом pin"
+
+    # Офлайн-проверка show_link (vpn-admin.sh) при пустом pin — через env VPN_ADMIN_*
+    fresh = bash('render_config "TestPass_123" true', source=SETUP).stdout
+    with TempConfig(fresh) as cfg:
+        admin_out = bash(
+            'get_ip() { echo 203.0.113.7; }; show_link',
+            source=ADMIN,
+            env={"VPN_ADMIN_CERT": "/nonexistent", "VPN_ADMIN_CONFIG": cfg.bash_path},
+        ).stdout
+        assert "MITM" in admin_out and "БЕЗ pinSHA256" in admin_out, admin_out
+        assert "+ сертификат" not in admin_out, "show_link соврал про «+ сертификат» при пустом pin"
 
 
 @test
@@ -631,14 +1164,12 @@ def detect_ssh_ports_survives_failing_sshd():
         fake = Path(tmp) / "sshd"
         fake.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8", newline="\n")
         fake.chmod(0o755)
-        fake_dir = to_bash_path(tmp)
-        if os.name == "nt":  # В PATH нельзя «C:/...» (двоеточие — разделитель), нужно «/c/...»
-            fake_dir = "/" + fake_dir[0].lower() + fake_dir[2:]
+        fake_dir = to_bash_path_for_path_var(tmp)
         # Вызов напрямую, а не через $(...): внутри $(...) bash отключает set -e,
         # и баг бы не воспроизвёлся
-        script = (f'PATH="{fake_dir}:$PATH"; '
-                  'detect_ssh_ports; echo "AFTER_OK"')
-        out = bash(script, source=SETUP, env={"SSH_CONNECTION": "198.51.100.1 50000 203.0.113.7 2222"}).stdout
+        script = 'PATH="$MOCK_BIN:$PATH"; detect_ssh_ports; echo "AFTER_OK"'
+        out = bash(script, source=SETUP,
+                   env={"MOCK_BIN": fake_dir, "SSH_CONNECTION": "198.51.100.1 50000 203.0.113.7 2222"}).stdout
         assert "AFTER_OK" in out, "detect_ssh_ports оборвал скрипт при сбое sshd"
         assert "2222" in out.split()
     finally:
