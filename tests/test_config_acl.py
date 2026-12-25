@@ -65,6 +65,12 @@ def warp_domain_lists_match_and_cover_full_google_ecosystem() -> None:
         "gvt1.com",
         "g.co",
         "instagram.com",
+        "discord.com",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.gg",
+        "discord.media",
+        "discordcdn.com",
         "chatgpt.com",
         "claude.com",
         "threads.com",
@@ -149,7 +155,9 @@ def sniff_quic_and_links_identical_in_both_scripts() -> None:
     b = bash(call, source=ADMIN).stdout
     assert a == b
     links = dict(line.split("\t", 1) for line in a.strip().splitlines())
-    assert set(links) == {"porthop", "standard", "nopin", "official"}
+    assert set(links) == {"hoponly", "porthop", "standard", "nopin", "official"}
+    assert "203.0.113.7:25443?" in links["hoponly"] and "mport=20000-50000#Hysteria2-AntiTSPU" in links["hoponly"]
+    assert "mport=443," not in links["hoponly"]
     assert "pinSHA256=ab12cd" in links["standard"] and "sni=bing.com" in links["standard"]
     no_pin = bash('build_links "203.0.113.7" "Pass_word-123" ""', source=ADMIN).stdout
     assert "pinSHA256" not in no_pin

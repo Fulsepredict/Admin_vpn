@@ -110,17 +110,20 @@ cert_pin() {
 }
 
 # Ссылки для клиентов: "метка<TAB>ссылка".
-# standard — статический порт 443 (рекомендуется для Windows TUN ПК и 4G/5G).
-# porthop  — port hopping (mport=443,20000-50000), если провайдер глушит одиночный UDP порт.
+# hoponly  — порт 25443 + mport=20000-50000 без порта 443 (против блока UDP 443 на ТСПУ).
+# standard — статический порт 443 (для сетей без блокировки одиночного UDP 443).
+# porthop  — port hopping (mport=443,20000-50000).
 build_links() {
     local ip="$1" password="$2" pin="$3"
     local base="insecure=1&sni=${CERT_CN}&alpn=h3"
     local pinned="$base"
     [[ -n "$pin" ]] && pinned="${base}&pinSHA256=${pin}"
-    local ports="${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END}"
+    local hop_range="${HOP_PORT_START}-${HOP_PORT_END}"
+    local ports="${LISTEN_PORT},${hop_range}"
 
-    printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
+    printf 'hoponly\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-AntiTSPU\n' "$password" "$ip" "$HOP_INITIAL_PORT" "$pinned" "$hop_range"
     printf 'standard\thy2://%s@%s:%s?%s#Hysteria2\n' "$password" "$ip" "$LISTEN_PORT" "$pinned"
+    printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
     printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
     printf 'official\thysteria2://%s@%s:%s/?%s#Hysteria2-Official\n' "$password" "$ip" "$ports" "$pinned"
 }

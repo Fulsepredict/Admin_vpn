@@ -43,18 +43,19 @@ vpn-admin check-warp
 
 ## 💻 Рекомендуемый профиль клиента Windows 11 (`NekoBox` / `Throne`)
 
-`vpn-admin link` выводит 4 ссылки:
+`vpn-admin link` выводит 5 ссылок:
 
 | № | Ссылка | Когда использовать |
 |---|--------|--------------------|
-| 1 | `hy2://…:443?…&sni=bing.com&pinSHA256=…#Hysteria2` | **Рекомендуемая для ПК Windows TUN, Antigravity IDE и 4G/5G.** Статический порт `443` без 30-сек миграций портов |
-| 2 | `hy2://…&sni=bing.com&pinSHA256=…&mport=443,20000-50000#Hysteria2-PortHop` | Если провайдер блокирует или троттлит одиночный UDP-порт |
-| 3 | `hy2://…&sni=bing.com&mport=…#Hysteria2-PortHop-NoPin` | Для старых клиентов без поддержки `pinSHA256` |
-| 4 | `hysteria2://…@IP:443,20000-50000/?…&sni=bing.com…` | Официальный формат URI Hysteria 2 |
+| 1 | `hy2://…:25443?…&sni=bing.com&pinSHA256=…&mport=20000-50000#Hysteria2-AntiTSPU` | **Рекомендуемая в РФ при блоке `UDP 443` на ТСПУ.** Мгновенный старт через `25443` и прыжки только в `20000-50000` (`Hop Interval = 60s`) |
+| 2 | `hy2://…:443?…&sni=bing.com&pinSHA256=…#Hysteria2` | Статический порт `443` (если провайдер не глушит одиночный `UDP 443`) |
+| 3 | `hy2://…&sni=bing.com&pinSHA256=…&mport=443,20000-50000#Hysteria2-PortHop` | Смешанный Port Hopping (`443` + `20000-50000`) |
+| 4 | `hy2://…&sni=bing.com&mport=…#Hysteria2-PortHop-NoPin` | Для старых клиентов без поддержки `pinSHA256` |
+| 5 | `hysteria2://…@IP:443,20000-50000/?…&sni=bing.com…` | Официальный формат URI Hysteria 2 |
 
 **Оптимальные настройки `TUN` в `NekoBox` на Windows 11:**
-* `Stack`: **`gVisor`** | `MTU`: **`1280`** (выравнивание `MSS = 1240` с `WARP`) | `Strict Route`: **`Включён`** | `FakeDNS`: **`Выключен`**.
-* `Up / Down Mbps`: **`0` / `0`** | `Domain Strategy`: **`prefer_ipv4`** (`ipv4_only`).
+* `Stack`: **`Mixed`** (полная совместимость с Electron / **Discord**; домены Discord уже включены в пресет WARP) | `MTU`: **`1280`** (выравнивание `MSS = 1240` с `WARP`) | `Strict Route`: **`Включён`** | `FakeDNS`: **`Выключен`**.
+* `Порт`: **`25443`** | `Hop Port`: **`20000-50000`** (без мёртвого `443,`) | `Hop Interval (s)`: **`60`** | `Up / Down Mbps`: **`0` / `0`** | `Domain Strategy`: **`prefer_ipv4`**.
 * **Маршрутизация (`direct`):** процессы `ssh.exe`, `scp.exe`, `sftp.exe` (выводит управление VPS по SSH из-под туннеля) и частные подсети `ip_is_private: true` + `route_exclude_address` RFC1918. **Никогда не добавляйте `svchost.exe` в исключения**, чтобы не пустить системный DNS Windows (`Dnscache`) мимо VPN.
 * Инструкция раздельного туннелирования для банков и сервисов РФ: `vpn-admin ru-bypass`.
 

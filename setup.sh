@@ -303,12 +303,12 @@ EOF
 }
 
 print_summary() {
-    local server_ip pin label link porthop="" standard=""
+    local server_ip pin label link hoponly="" standard=""
     server_ip=$(get_public_ip)
     pin=$(cert_pin "$HYSTERIA_CERT" || true)
     while IFS=$'\t' read -r label link; do
         case "$label" in
-            porthop)  porthop="$link" ;;
+            hoponly)  hoponly="$link" ;;
             standard) standard="$link" ;;
             *)        ;;
         esac
@@ -319,8 +319,8 @@ print_summary() {
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}\n"
     echo -e "  ${BOLD}IP сервера:${NC}   ${server_ip}"
     echo -e "  ${BOLD}Пароль VPN:${NC}   ${VPN_PASSWORD}"
-    echo -e "  ${BOLD}1. Статическая ссылка (порт ${LISTEN_PORT}, РЕКОМЕНДУЕТСЯ для ПК Windows TUN и 4G/5G):${NC}\n  ${CYAN}${standard}${NC}\n"
-    echo -e "  ${BOLD}2. Ссылка с Port Hopping:${NC}\n  ${DIM}${porthop}${NC}\n"
+    echo -e "  ${BOLD}1. Анти-ТСПУ ссылка (порт ${HOP_INITIAL_PORT}, mport=${HOP_PORT_START}-${HOP_PORT_END} без блока UDP 443, Hop Interval=60s):${NC}\n  ${CYAN}${hoponly}${NC}\n"
+    echo -e "  ${BOLD}2. Статическая ссылка (порт ${LISTEN_PORT}):${NC}\n  ${DIM}${standard}${NC}\n"
     echo -e "  ${DIM}Панель: vpn-admin | Проверка WARP: vpn-admin check-warp${NC}\n"
 }
 

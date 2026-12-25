@@ -178,17 +178,18 @@ show_link() {
 
     while IFS=$'\t' read -r label link; do
         case "$label" in
-            standard) echo -e "  ${BOLD}1. Статическая (порт ${LISTEN_PORT} — РЕКОМЕНДУЕТСЯ для ПК Windows TUN, IDE и 4G/5G):${NC}" ;;
-            porthop)  echo -e "  ${BOLD}2. С Port Hopping (mport=${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END} — если провайдер глушит одиночный UDP):${NC}" ;;
-            nopin)    echo -e "  ${BOLD}3. Port Hopping без pinSHA256 (для старых клиентов):${NC}" ;;
-            official) echo -e "  ${BOLD}4. Официальный формат Hysteria (диапазон портов в адресе):${NC}" ;;
+            hoponly)  echo -e "  ${BOLD}1. Анти-ТСПУ Hop-Only (порт ${HOP_INITIAL_PORT}, mport=${HOP_PORT_START}-${HOP_PORT_END} — РЕКОМЕНДУЕТСЯ в РФ при блоке UDP 443, Hop Interval=60s):${NC}" ;;
+            standard) echo -e "  ${BOLD}2. Статическая (только порт ${LISTEN_PORT} — для сетей без блокировки одиночного UDP 443):${NC}" ;;
+            porthop)  echo -e "  ${BOLD}3. С Port Hopping + 443 (mport=${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END}):${NC}" ;;
+            nopin)    echo -e "  ${BOLD}4. Port Hopping без pinSHA256 (для старых клиентов):${NC}" ;;
+            official) echo -e "  ${BOLD}5. Официальный формат Hysteria (диапазон портов в адресе):${NC}" ;;
             *)        echo -e "  ${BOLD}${label}:${NC}" ;;
         esac
         echo -e "  ${CYAN}${link}${NC}\n"
     done < <(build_links "$ip" "$pass" "$pin")
 
     [[ -n "$pin" ]] && echo -e "  ${DIM}pinSHA256 + sni=${CERT_CN} — защита от MITM и маскировка под HTTP/3.${NC}"
-    echo -e "  ${DIM}Для Windows 11 NekoBox рекомендуется: Stack=gVisor, MTU=1280, ssh.exe в direct.${NC}"
+    echo -e "  ${DIM}Для Windows 11 NekoBox рекомендуется: Stack=Mixed, MTU=1280, Hop Interval=60s, ssh.exe в direct.${NC}"
     pause
 }
 

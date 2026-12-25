@@ -67,6 +67,7 @@ WARP_SOCKS_PORT=40000
 WARP_UPSTREAM_PORT=40001
 
 LISTEN_PORT=443
+HOP_INITIAL_PORT=25443
 HOP_PORT_START=20000
 HOP_PORT_END=50000
 CERT_CN="bing.com"
@@ -140,6 +141,9 @@ RECOMMENDED_WARP_DOMAINS=(
     instagram.com cdninstagram.com ig.me
     facebook.com facebook.net fbcdn.net fbsbx.com meta.com
     threads.net threads.com
+    # Discord (API, Updater, CDN, Gateway & Voice)
+    discord.com discordapp.com discordapp.net
+    discord.gg discord.media discordcdn.com
     # OpenAI / ChatGPT
     openai.com chatgpt.com oaistatic.com oaiusercontent.com sora.com
     # Anthropic / Claude
