@@ -227,7 +227,7 @@ apply_config_change() {
         return 1
     fi
 
-    mkdir -p -m 0700 "$RUN_STATE_DIR" 2>/dev/null || mkdir -p "$RUN_STATE_DIR"
+    mkdir -p "$RUN_STATE_DIR" 2>/dev/null || true
     chmod 700 "$RUN_STATE_DIR" 2>/dev/null || true
     local nonce status_file req_file
     nonce="$(date +%s%N 2>/dev/null || echo "${RANDOM}_$$")"
