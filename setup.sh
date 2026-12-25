@@ -257,8 +257,10 @@ configure_firewall() {
 
     migrate_porthop_nat_rules
     run_logged ufw --force enable || warn "ufw не включился"
-    # Гарантируем проверку и установку правила в текущей сессии (iptables -t nat -C)
+    # ufw enable подгружает before.rules через iptables-restore -n без очистки *nat —
+    # схлопываем возможный дубликат до строго единственного живого правила.
     local live_rule=(PREROUTING ! -i lo -m addrtype --dst-type LOCAL -p udp --dport "${HOP_PORT_START}:${HOP_PORT_END}" -j REDIRECT --to-ports "${LISTEN_PORT}")
+    while iptables -t nat -D "${live_rule[@]}" 2>/dev/null; do :; done
     if ! iptables -t nat -C "${live_rule[@]}" 2>/dev/null; then
         iptables -t nat -A "${live_rule[@]}" 2>>"$SETUP_LOG" || warn "Ошибка добавления NAT-правила"
     fi

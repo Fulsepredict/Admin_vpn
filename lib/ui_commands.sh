@@ -37,9 +37,10 @@ migrate_porthop_nat_rules() {
             :
         done
         local safe_rule=(PREROUTING ! -i lo -m addrtype --dst-type LOCAL -p udp --dport "${HOP_PORT_START}:${HOP_PORT_END}" -j REDIRECT --to-ports "${LISTEN_PORT}")
-        if ! iptables -t nat -C "${safe_rule[@]}" 2>/dev/null; then
-            iptables -t nat -A "${safe_rule[@]}" 2>/dev/null || true
-        fi
+        while iptables -t nat -D "${safe_rule[@]}" 2>/dev/null; do
+            :
+        done
+        iptables -t nat -A "${safe_rule[@]}" 2>/dev/null || true
     fi
 }
 
