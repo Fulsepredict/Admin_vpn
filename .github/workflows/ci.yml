@@ -1,18 +1,14 @@
 # Автоматическая проверка каждого изменения.
-# 1) lint-and-unit — ShellCheck + юнит-тесты (быстро, без изменения системы).
-# 2) integration   — настоящая установка на чистой Ubuntu в одноразовой
-#    виртуалке GitHub: setup.sh, затем tests/integration.sh (туннель, WARP,
-#    sniffing, автооткат, upgrade, повторный запуск).
+# 1) lint-and-unit — ShellCheck (все скрипты и lib/*.sh) + юнит-тесты.
+# 2) integration   — настоящая установка на чистой Ubuntu 24.04: setup.sh,
+#    затем tests/integration.sh (туннель, WARP IPv4-only, sniffing, автооткат, upgrade).
 name: CI
 
 on:
-  # Любая ветка: изменения проверяются ДО попадания в main,
-  # ведь ссылки установки (raw.githubusercontent.com/.../main/...) берут код прямо из main
   push:
   pull_request:
   workflow_dispatch:
 
-# Минимальные права: workflow только читает код
 permissions:
   contents: read
 
@@ -28,8 +24,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-yaml
-          # Закреплённая версия ShellCheck: в apt Ubuntu более старая версия,
-          # у неё другие коды предупреждений — результаты расходились бы с локальными
           curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
             | tar -xJ -C /tmp
           sudo install -m 755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
@@ -38,7 +32,10 @@ jobs:
           SHELLCHECK_VERSION: v0.11.0
 
       - name: ShellCheck
-        run: shellcheck -x -S style setup.sh vpn-admin.sh install.sh tests/integration.sh
+        run: shellcheck -x -S style setup.sh vpn-admin.sh install.sh lib/*.sh tests/integration.sh tests/integration_tunnel.sh
+
+      - name: Compile Python modules
+        run: python3 -m py_compile lib/warp_ipv4_guard.py tests/*.py
 
       - name: Unit tests
         run: python3 tests/test_audit.py
@@ -56,8 +53,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-yaml
 
-      # VPN_ADMIN_SOURCE_FILE: ставим vpn-admin из этого коммита, а не с GitHub,
-      # чтобы проверялся именно тот код, который сейчас в ревью
       - name: Run setup.sh
         run: sudo VPN_ADMIN_SOURCE_FILE="$PWD/vpn-admin.sh" bash setup.sh
 
@@ -71,3 +66,4 @@ jobs:
           sudo journalctl -u hysteria-server -n 100 --no-pager || true
           sudo ufw status verbose || true
           sudo iptables -t nat -S || true
+          sudo ip -4 rule show || true

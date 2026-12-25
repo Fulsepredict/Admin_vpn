@@ -1,0 +1,126 @@
+#!/bin/bash
+# Валидация паролей, нормализация/батчинг доменов и безопасное чтение TTY.
+
+# version_ge A B — истина, если версия A >= B (например, 2.6.1 >= 2.5.2).
+version_ge() {
+    local first
+    first=$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)
+    [[ "$first" == "$2" ]]
+}
+
+# Случайный пароль только из [A-Za-z0-9]: безопасен в YAML и в ссылке hy2://
+generate_password() {
+    local raw
+    raw=$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9')
+    printf '%s\n' "${raw:0:${PASSWORD_LENGTH}}"
+}
+
+# Только [A-Za-z0-9_-]: такой пароль не ломает YAML, awk и ссылку hy2://
+validate_password() {
+    local value="$1"
+    (( ${#value} >= PASSWORD_MIN_LEN && ${#value} <= PASSWORD_MAX_LEN )) || return 1
+    LC_ALL=C grep -Eqx '[A-Za-z0-9_-]+' <<< "$value"
+}
+
+# Домен вида example.com / sub.example.co.uk (минимум 2-го уровня, ASCII lowercase).
+validate_domain() {
+    local value="$1"
+    (( ${#value} >= 4 && ${#value} <= 253 )) || return 1
+    LC_ALL=C grep -Eqx '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}' <<< "$value"
+}
+
+# Очищает одиночный токен ввода: убирает схему http(s)://, ведущий wildcard *.,
+# путь/порт после домена, конечную точку и приводит к нижнему регистру ASCII.
+normalize_domain_token() {
+    local token="$1"
+    token="${token,,}"
+    token="${token#https://}"
+    token="${token#http://}"
+    # Если передан URL вида https://www.youtube.com/watch?v=1, срезаем путь и порт
+    if [[ "$token" == */* ]]; then
+        token="${token%%/*}"
+    fi
+    if [[ "$token" == *:* ]]; then
+        token="${token%%:*}"
+    fi
+    while [[ "$token" == \*.* ]]; do
+        token="${token#\*.}"
+    done
+    token="${token#.}"
+    token="${token%.}"
+    printf '%s\n' "$token"
+}
+
+# Разбирает произвольный набор аргументов CLI или строку TUI (через пробел,
+# запятую, точку с запятой или перевод строки).
+# Если хотя бы один токен не проходит validate_domain, печатает его в stderr
+# и возвращает код 2 без частичного вывода (транзакционность батча).
+parse_domain_batch() {
+    local raw_all="$*"
+    local token norm
+    local tokens=()
+    local valid_list=()
+    declare -A seen=()
+
+    # Разбор через read -r -a делит строку строго по пробелам без glob-раскрытия *.domain
+    IFS=' ' read -r -a tokens <<< "$(printf '%s' "$raw_all" | tr ',;\t\r\n' '     ')"
+    for token in "${tokens[@]}"; do
+        [[ -z "$token" ]] && continue
+        norm=$(normalize_domain_token "$token")
+        if ! validate_domain "$norm"; then
+            printf '%s\n' "$token" >&2
+            return 2
+        fi
+        if [[ -z "${seen[$norm]:-}" ]]; then
+            seen["$norm"]=1
+            valid_list+=("$norm")
+        fi
+    done
+
+    if (( ${#valid_list[@]} == 0 )); then
+        return 2
+    fi
+
+    printf '%s\n' "${valid_list[@]}"
+    return 0
+}
+
+# Безопасное чтение строки из интерактивного терминала с защитой от закрытого PTY (EOF).
+# Возвращает 1, если stdin не терминал или сессия SSH оборвалась.
+prompt_read() {
+    local prompt_text="$1"
+    local __out_var="$2"
+    [[ -t 0 ]] || return 1
+    echo -ne "$prompt_text"
+    local line=""
+    if ! IFS= read -r line; then
+        return 1
+    fi
+    printf -v "$__out_var" '%s' "$line"
+    return 0
+}
+
+# SHA-256 отпечаток сертификата (hex, без двоеточий) для параметра pinSHA256.
+cert_pin() {
+    local cert="${1:-$CERT_FILE}" fingerprint
+    fingerprint=$(openssl x509 -noout -fingerprint -sha256 -in "$cert" 2>/dev/null) || return 1
+    fingerprint="${fingerprint#*=}"
+    fingerprint="${fingerprint//:/}"
+    printf '%s\n' "${fingerprint,,}"
+}
+
+# Ссылки для клиентов: "метка<TAB>ссылка".
+# standard — статический порт 443 (рекомендуется для Windows TUN ПК и 4G/5G).
+# porthop  — port hopping (mport=443,20000-50000), если провайдер глушит одиночный UDP порт.
+build_links() {
+    local ip="$1" password="$2" pin="$3"
+    local base="insecure=1&sni=${CERT_CN}&alpn=h3"
+    local pinned="$base"
+    [[ -n "$pin" ]] && pinned="${base}&pinSHA256=${pin}"
+    local ports="${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END}"
+
+    printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
+    printf 'standard\thy2://%s@%s:%s?%s#Hysteria2\n' "$password" "$ip" "$LISTEN_PORT" "$pinned"
+    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
+    printf 'official\thysteria2://%s@%s:%s/?%s#Hysteria2-Official\n' "$password" "$ip" "$ports" "$pinned"
+}

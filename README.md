@@ -2,142 +2,114 @@
 
 [![CI](https://github.com/Fulsepredict/Admin_vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/Fulsepredict/Admin_vpn/actions/workflows/ci.yml)
 
-> Установщик и консольная панель управления VPN на базе **Hysteria 2** с **Google BBR**, **5G/LTE QUIC тюнингом**, **Cloudflare WARP (SOCKS5)**, **Smart ACL + sniffing** и **Port Hopping**.
+> Установщик и консольная панель управления VPN на базе **Hysteria 2** с **Google BBR**, **Cloudflare WARP IPv4-Only (`WireGuard` + `TCPMSS 1240`)**, **Smart ACL + Sniffing (`5228-5230`)**, защитой длинных ИИ-стримов (`QUIC 120s` + `TCP KeepAlive 25s`) и безопасным транзакционным движком.
 
 ---
 
-## ⚡ Что умеет
+## ⚡ Ключевые возможности
 
-* 🚀 **Скорость и стабильность на 5G/LTE:** Hysteria 2 (QUIC поверх UDP) + принудительный адаптивный **BBR** (`ignoreClientBandwidth: true`, чтобы мобильные клиенты не включали агрессивный `Brutal`) + защита от потери крупных пакетов на сотовых вышках (`disablePathMTUDiscovery: true`) + буферы UDP **8 MB** и оптимизация `nf_conntrack`.
-* 🌐 **Smart ACL через Cloudflare WARP + анти-QUIC:** трафик к Instagram/Meta, Threads, ChatGPT, Claude, Google/Gemini/Antigravity и стримингам выходит через Cloudflare WARP (`127.0.0.1:40000`), а внешний `UDP 443` блокируется (`reject(all, udp/443)`), чтобы браузеры и приложения мгновенно переходили на стабильный `TCP 443`.
-* 🇺🇸 **Режим `google-mode` для серверов в США/Европе:** если ваш VPS уже находится в США, команда `vpn-admin google-mode direct` переключает всю экосистему Google, Gemini и Antigravity (`antigravity.google`, `cloudcode-pa.googleapis.com`, `pki.goog`) на чистый прямой IPv4 вашего сервера (`mode: 46` без утечки IPv6).
-* 🇷🇺 **Обход VPN для Сбербанка, Яндекса и Госуслуг (`vpn-admin ru-bypass`):** готовые инструкции в 1 клик и списки доменов для раздельного туннелирования российских сервисов напрямую мимо VPN.
-* 🧲 **Sniffing (`rewriteDomain: true`, работает и в TUN-режиме):** сервер сам определяет имя сайта по TLS SNI / HTTP Host / QUIC и передаёт распознанный домен в исходящий прокси.
-* 🔀 **Port Hopping (UDP 20000–50000) + `sni=bing.com`:** клиент периодически меняет порт подключения и передаёт корректный SNI для прохождения мобильных ТСПУ.
-* 🔒 **Закреплённый сертификат (pinSHA256):** ссылки содержат отпечаток сертификата сервера, поэтому клиент не подключится к подставному серверу, даже при `insecure=1`.
-* 🛡️ **Аккуратная безопасность:** UFW **без сброса** существующих правил (порт SSH определяется автоматически), Fail2ban, ключ и конфиг закрыты правами `640`, автообновления безопасности.
-* ♻️ **Безопасные изменения:** любая правка конфига из `vpn-admin` делается с бэкапом; если Hysteria не запустилась — автоматический откат.
-* 🩺 **Бережный Healthcheck каждые 5 минут:** проверяет `warp=on` с 3 повторными попытками, чтобы единичный сетевой лаг не перезапускал `warp-svc` и не обрывал живые сессии.
-
-> [!IMPORTANT]
-> **Честно о WARP и Google.** Бесплатный WARP даёт общий IP Cloudflare вместо IP хостинга. Однако если ваш сервер физически расположен в **США**, родной IPv4 вашего VPS для входа в аккаунты Google и **Antigravity IDE** значительно чище общего пула WARP (который Google нередко помечает как спам или РФ). Для американских серверов рекомендуется выполнить: `vpn-admin google-mode direct`.
+* 🛡️ **100% WARP IPv4-Only без утечки в `2a09:bac5:...`:** ядровой интерфейс `WireGuard` (`wg-quick@warp`, изолированная таблица `Table = 51820`, `MTU = 1280`, `TCPMSS = 1240`) + нативный `Hysteria 2` outbound (`mode: 4`, `bindDevice: warp`). Основная таблица маршрутов сервера (`main`) и SSH не затрагиваются, трафик WARP управляется ядровым **Google BBR**, а для LXC/OpenVZ предусмотрен автоматический резерв `socks5-ipv4` (`warp-ipv4-guard`).
+* 🇺🇸 **Полный единый контур экосистемы Google (55 доменов):** `google.com` (`payments`, `play`, `one`), **YouTube** (`youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com`), **Gmail** (`gmail.com`, `googlemail.com`), **Antigravity IDE & Gemini** (`antigravity.google`, `googleapis.com`, `deepmind.google`) и антифрод-телеметрия (`doubleclick.net`, `googlesyndication.com`), плюс сниффинг портов **`5228-5230/tcp`** (`mtalk.google.com`). Никаких фоновых утечек кук Google с прямого IP VPS.
+* 🚀 **Стабильность длинных (10+ мин) сессий ИИ-агентов и 5G/LTE:** `ignoreClientBandwidth: true` (принудительный BBR вместо Brutal), `maxIdleTimeout: 120s`, `udpIdleTimeout: 120s`, `disablePathMTUDiscovery: true`, буферы ядра **16 MB**, `tcp_mtu_probing = 1` и короткий `tcp_keepalive_time = 25s` (удерживает SSE/HTTP2-стримы во время фаз *Extended Thinking*).
+* 🔒 **Атомарность, Pre-flight и защита SSH:** пакетное добавление/удаление доменов (`vpn-admin add-domain d1 d2 d3`) за **1** рестарт, pre-flight проверка конфига самим движком `hysteria server` на `127.0.0.1:0` внутри `/etc/hysteria`, атомарный `rename(2)`, раздельные `flock` и отвязанный через `systemd-run --collect` перезапуск с автооткатом (терминал SSH не зависает даже при обрыве туннеля).
+* 🧱 **Защита периметра, DoT и X509v3 SAN:** зашифрованный DNS `tls://1.1.1.1:853`, блокировка SSRF/LAN-пакетов (`0.0.0.0/8`, `127.0.0.0/8`, RFC1918, CGNAT, IPv6 local) в `acl.inline`, сертификаты с расширением `X509v3 Subject Alternative Name` (`pinSHA256` + `SNIGuard`) и Port Hopping NAT строго с `! -i lo -m addrtype --dst-type LOCAL`.
 
 ---
 
 ## 🚀 Установка на новый сервер
 
-Поддерживается **Ubuntu 22.04 / 24.04** и **Debian 12** (автоматически проверяется в CI на Ubuntu 24.04). Запускать от `root`:
+Поддерживаются **Ubuntu 22.04 / 24.04** и **Debian 12** (`root`):
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Fulsepredict/Admin_vpn/main/setup.sh)
 ```
 
-Скрипт поставит пакеты, настроит ядро, поднимет WARP, Hysteria 2, файрвол, healthcheck и выведет ссылки для подключения. Лог установки: `/var/log/vpn-setup.log`.
-
-Повторный запуск безопасен: **пароль, сертификат и домены, добавленные вручную, сохраняются**, правила файрвола не дублируются.
+Повторный запуск идемпотентен: **пароль, сертификат, режим `google-mode` и пользовательские домены сохраняются**.
 
 ---
 
-## ♻️ Обновление уже работающего сервера
-
-Если сервер ставился старой версией скрипта, выполни две команды:
+## ♻️ Обновление работающего сервера
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/Fulsepredict/Admin_vpn/main/install.sh)
 vpn-admin upgrade -y
+vpn-admin warp-mode wg-ipv4
+vpn-admin check-warp
 ```
 
-1. `install.sh` обновляет панель `vpn-admin` и бережный healthcheck.
-2. `vpn-admin upgrade` включает **5G QUIC тюнинг**, **sniffing (`rewriteDomain: true`)**, **блокировку внешнего UDP 443**, приоритет **IPv4**, добавляет все домены **Google / Antigravity** и убирает дубли в ACL. Перед изменением делается бэкап, при сбое — автооткат. Пароль и сертификат **не меняются**.
-3. Если сервер находится в США — переключи Google/Antigravity на прямой IPv4 сервера:
-   ```bash
-   vpn-admin google-mode direct
-   ```
-
-Проверить результат: `vpn-admin test-ai` и получить обновлённые ссылки (с `sni=bing.com`): `vpn-admin link`.
+Если родной IPv4 вашего американского VPS имеет идеальную репутацию в Google (без метки РФ), экосистему Google можно переключить на прямой IPv4 сервера (`mode: 4`): `vpn-admin google-mode direct`.
 
 ---
 
-## 📱 Подключение на устройствах и обход для банков РФ
+## 💻 Рекомендуемый профиль клиента Windows 11 (`NekoBox` / `Throne`)
 
-`vpn-admin link` показывает 4 ссылки:
+`vpn-admin link` выводит 4 ссылки:
 
 | № | Ссылка | Когда использовать |
 |---|--------|--------------------|
-| 1 | `hy2://…&sni=bing.com&pinSHA256=…&mport=443,20000-50000#Hysteria2-PortHop` | **Рекомендуемая для Wi-Fi и ПК.** Port hopping + SNI + закреплённый сертификат |
-| 2 | `hy2://…:443?…&sni=bing.com&pinSHA256=…#Hysteria2` | **Только порт 443 (лучше для мобильных сетей 4G/5G РФ**, если оператор режет высокие UDP-порты) |
-| 3 | `hy2://…&sni=bing.com&mport=…#Hysteria2-PortHop-NoPin` | Если клиент не подключается по ссылкам 1–2 (не понимает `pinSHA256`) |
-| 4 | `hysteria2://…@IP:443,20000-50000/?…&sni=bing.com…` | Официальный формат Hysteria: диапазон портов прямо в адресе |
+| 1 | `hy2://…:443?…&sni=bing.com&pinSHA256=…#Hysteria2` | **Рекомендуемая для ПК Windows TUN, Antigravity IDE и 4G/5G.** Статический порт `443` без 30-сек миграций портов |
+| 2 | `hy2://…&sni=bing.com&pinSHA256=…&mport=443,20000-50000#Hysteria2-PortHop` | Если провайдер блокирует или троттлит одиночный UDP-порт |
+| 3 | `hy2://…&sni=bing.com&mport=…#Hysteria2-PortHop-NoPin` | Для старых клиентов без поддержки `pinSHA256` |
+| 4 | `hysteria2://…@IP:443,20000-50000/?…&sni=bing.com…` | Официальный формат URI Hysteria 2 |
 
-### 🇷🇺 Как пустить Сбербанк, Яндекс и Госуслуги мимо VPN (`vpn-admin ru-bypass`)
-Чтобы российские банки и сервисы видели ваш настоящий российский IP и открывались мгновенно:
-* **Hiddify:** Настройки (⚙️) → Регион (Region) → выбери **Россия (`ru`)**.
-* **v2rayN (v7+):** Настройки → Региональные пресеты (Regional presets) → **Россия (Russia)**.
-* **NekoBox / Streisand / Shadowrocket:** добавь в правила маршрутизации `Direct` (Напрямую) для `geosite:ru`, `geoip:ru` и доменов `.ru`, `.su`, `.xn--p1ai`. Полный список доменов выводит команда `vpn-admin ru-bypass`.
+**Оптимальные настройки `TUN` в `NekoBox` на Windows 11:**
+* `Stack`: **`gVisor`** | `MTU`: **`1280`** (выравнивание `MSS = 1240` с `WARP`) | `Strict Route`: **`Включён`** | `FakeDNS`: **`Выключен`**.
+* `Up / Down Mbps`: **`0` / `0`** | `Domain Strategy`: **`prefer_ipv4`** (`ipv4_only`).
+* **Маршрутизация (`direct`):** процессы `ssh.exe`, `scp.exe`, `sftp.exe` (выводит управление VPS по SSH из-под туннеля) и частные подсети `ip_is_private: true` + `route_exclude_address` RFC1918. **Никогда не добавляйте `svchost.exe` в исключения**, чтобы не пустить системный DNS Windows (`Dnscache`) мимо VPN.
+* Инструкция раздельного туннелирования для банков и сервисов РФ: `vpn-admin ru-bypass`.
 
 ---
 
-## 🖥️ Панель `vpn-admin`
-
-Интерактивное меню:
+## 🖥️ Команды панели `vpn-admin`
 
 ```bash
-vpn-admin
+vpn-admin                                   # интерактивное TUI-меню
+vpn-admin status                            # статус Hysteria, WARP IPv4-only, sniffing, BBR
+vpn-admin check-warp                        # сверка Direct vs WARP (стек IPv4/IPv6, MTU, TCPMSS, SAN)
+vpn-admin warp-mode [wg-ipv4|socks5-ipv4]   # переключить бэкенд WARP IPv4-only
+vpn-admin google-mode [direct|warp]         # маршрут всей экосистемы Google/YouTube/Gmail/Antigravity
+vpn-admin add-domain d1.com d2.com,d3.com   # пакетное добавление доменов за 1 рестарт
+vpn-admin remove-domain d1.com d2.com       # пакетное удаление доменов за 1 рестарт
+vpn-admin domains                           # список доменов через WARP
+vpn-admin link                              # ссылки подключения с sni=bing.com и pinSHA256
+vpn-admin test-ai                           # проверка ChatGPT / Claude / YouTube / Antigravity
+vpn-admin ru-bypass                         # правила обхода для банков РФ, LAN и ssh.exe
+vpn-admin password [НОВЫЙ]                  # сменить пароль (8–64 символа: A-Z a-z 0-9 _ -)
+vpn-admin upgrade [-y]                      # атомарное обновление конфига и NAT-правил
+vpn-admin restart | toggle | logs | backup  # управление службами, журналом и бэкапами
+vpn-admin update | self-update | info       # обновление Hysteria 2, самой панели и инфо об ОС
 ```
 
-Все команды (подходят и для скриптов):
-
-```bash
-vpn-admin status                  # Hysteria, WARP, 5G QUIC, sniffing, режим Google, BBR
-vpn-admin link                    # ссылки для клиентов (с sni=bing.com и pinSHA256)
-vpn-admin test-ai                 # проверить ChatGPT / Claude / Instagram / Antigravity
-vpn-admin google-mode [direct|warp] # пустить Google/Antigravity напрямую (для VPS в США) или через WARP
-vpn-admin ru-bypass               # инструкция обхода VPN для Сбербанка, Яндекса и Госуслуг
-vpn-admin password [НОВЫЙ]        # сменить пароль (8–64 символа: A-Z a-z 0-9 _ -)
-vpn-admin domains                 # какие домены идут через WARP
-vpn-admin add-domain tiktok.com   # отправить домен (и все поддомены) через WARP
-vpn-admin remove-domain tiktok.com
-vpn-admin upgrade [-y]            # 5G QUIC + sniffing + домены Antigravity + чистка дублей
-vpn-admin logs                    # последние строки журнала Hysteria
-vpn-admin restart                 # перезапустить Hysteria и WARP
-vpn-admin toggle                  # остановить / запустить Hysteria
-vpn-admin backup                  # бэкап конфига (хранятся последние 30)
-vpn-admin update                  # обновить Hysteria 2
-vpn-admin self-update             # обновить саму панель с GitHub
-vpn-admin install-healthcheck     # переустановить healthcheck
-vpn-admin info                    # ОС, ядро, IP, UFW, Fail2ban
-vpn-admin migrate                 # как переехать на новый сервер
-```
-
-Логи: действия панели — `/var/log/vpn-admin.log`, healthcheck — `/var/log/vpn-healthcheck.log`, бэкапы — `/etc/hysteria/backups/`.
-
 ---
 
-## 🔥 Файрвол
-
-* Если UFW уже был включён, его правила **не сбрасываются** — добавляются только правила для SSH, Hysteria и port hopping.
-* Порт SSH определяется автоматически (текущая сессия, `sshd -T`, `ss`), поэтому SSH на нестандартном порту не отрежется.
-* Если UFW был выключен, после установки входящие соединения запрещены по умолчанию. Скрипт предупредит о сервисах, которые слушают другие TCP-порты (например, вебхуки ботов). Открыть порт: `ufw allow ПОРТ/tcp`.
-
----
-
-## 🧪 Тесты
-
-* `tests/test_audit.py` — юнит-тесты: вызывают настоящие функции скриптов на временных файлах (генерация конфига и ссылок, 5G QUIC тюнинг, переключение `google-mode`, валидация ввода, правки ACL, upgrade старого конфига, отсутствие опасных команд). Запуск: `python3 tests/test_audit.py` (нужны bash, PyYAML, shellcheck).
-* `tests/integration.sh` — интеграционный тест в GitHub Actions на чистой Ubuntu: полная установка, команды `vpn-admin`, автооткат, реальный туннель с port hopping и pinSHA256 (клиент в отдельном network namespace), WARP + sniffing в режиме «только IP» (как TUN), healthcheck, upgrade старого конфига и повторный запуск `setup.sh`.
-
----
-
-## 📂 Структура проекта
+## 📂 Модульная структура проекта (`<= 350` строк на файл)
 
 ```text
 Admin_vpn/
-├── setup.sh                  # установщик сервера
-├── vpn-admin.sh              # консольная панель управления
-├── install.sh                # установка / обновление vpn-admin на готовом сервере
+├── setup.sh                      # установщик сервера (Ubuntu/Debian)
+├── vpn-admin.sh                  # точка входа CLI / TUI панели
+├── install.sh                    # staging-установщик и обновлятор панели + lib/
+├── lgraph.yaml                   # архитектурные правила (max_file_lines: 350, no_cycles)
+├── lib/
+│   ├── constants.sh              # единые константы, пути и списки доменов Google/WARP
+│   ├── validation.sh             # валидация, нормализация батчей и чтение TTY
+│   ├── config.sh                 # атомарная запись, сертификат X509v3 SAN, QUIC, DoT, Sniff
+│   ├── acl.sh                    # Smart ACL, SSRF-защита, батчинг доменов, render/upgrade
+│   ├── transaction.sh            # flock, pre-flight на 127.0.0.1:0, systemd-run воркер
+│   ├── warp.sh                   # WireGuard WARP IPv4-only (wgcf v2.3.0 uTLS) и socks5-ipv4
+│   ├── healthcheck.sh            # бережный cron-мониторинг и диагностика check-warp
+│   ├── ui_commands.sh            # команды статуса, ссылок, служб и NAT-миграции
+│   ├── ui_domains.sh             # команды доменов, режимов Google/WARP и диагностики
+│   ├── lifecycle.sh              # установка панели, живой upgrade и self-update
+│   └── warp_ipv4_guard.py        # Python asyncio SOCKS5 IPv4-only шлюз (резерв LXC/OpenVZ)
 ├── tests/
-│   ├── test_audit.py         # юнит-тесты
-│   └── integration.sh        # интеграционный тест (GitHub Actions)
-├── .github/workflows/ci.yml  # автоматическая проверка каждого изменения
-└── README.md
+│   ├── test_audit.py             # точка входа юнит-тестов
+│   ├── test_helpers.py           # изолированное окружение TempConfig и запуск Git Bash
+│   ├── yaml_compat.py            # адаптер PyYAML + строгий оффлайн YAML-парсер
+│   ├── test_config_acl.py        # тесты конфигов, батчинга доменов, SSRF и upgrade
+│   ├── test_ops_security.py      # тесты LF, <=350 строк, SAN, staging и транзакций
+│   ├── test_warp_guard.py        # e2e-тесты асинхронного SOCKS5 шлюза warp_ipv4_guard
+│   ├── integration.sh            # интеграционные тесты на Ubuntu 24.04
+│   └── integration_tunnel.sh     # сквозной тест туннеля в отдельном network namespace
+└── .github/workflows/ci.yml      # CI пайплайн (ShellCheck + Unit + Integration)
 ```

@@ -1,0 +1,29 @@
+guardrails:
+  - rule_id: "GR-MAX-LINES"
+    title: "Лимит анти-монолита (не более 350 строк)"
+    severity: "blocker"
+    scope: "**"
+    predicate_type: "max_file_lines"
+    predicate_params:
+      max_lines: 350
+    rationale_ru: "Файлы свыше 350 строк превращаются в монолит, раздувают контекст и повышают риск поломки соседней логики."
+    remediation_ru: "Разделите модуль по зонам ответственности на независимые файлы <= 350 строк."
+
+  - rule_id: "GR-NO-CYCLES"
+    title: "Запрет циклических импортов"
+    severity: "blocker"
+    scope: "**"
+    predicate_type: "no_cycles"
+    predicate_params: {}
+    rationale_ru: "Циклические зависимости между модулями приводят к ошибкам инициализации и хрупкой архитектуре."
+    remediation_ru: "Вынесите общие константы, типы или базовые утилиты в отдельный модуль нижнего уровня."
+
+  - rule_id: "GR-NO-DANGEROUS-EVAL"
+    title: "Запрет динамического выполнения кода eval/exec в Python"
+    severity: "blocker"
+    scope: "lib/**,tests/**"
+    predicate_type: "ast_forbidden_regex"
+    predicate_params:
+      pattern: "\\b(eval|exec)\\s*\\("
+    rationale_ru: "Динамическое выполнение строк открывает вектор инъекции произвольного кода."
+    remediation_ru: "Используйте явный разбор структур данных и безопасные вызовы API."
