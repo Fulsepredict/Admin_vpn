@@ -47,6 +47,10 @@ source "${VPN_LIB_DIR}/config.sh"
 source "${VPN_LIB_DIR}/acl.sh"
 # shellcheck source=lib/transaction.sh
 source "${VPN_LIB_DIR}/transaction.sh"
+# shellcheck source=lib/obfs.sh
+source "${VPN_LIB_DIR}/obfs.sh"
+# shellcheck source=lib/google_proxy.sh
+source "${VPN_LIB_DIR}/google_proxy.sh"
 # shellcheck source=lib/warp.sh
 source "${VPN_LIB_DIR}/warp.sh"
 # shellcheck source=lib/healthcheck.sh
@@ -111,7 +115,9 @@ usage() {
   password [НОВЫЙ]                   сменить пароль (8–64 символа: A-Z a-z 0-9 _ -)
   check-warp                         диагностика Direct vs WARP (стек IPv4/IPv6, MTU, TCPMSS)
   test-ai                            проверить ChatGPT / Claude / YouTube / Antigravity
-  google-mode [direct|warp]          маршрут Google/YouTube/Gmail/Antigravity (direct ↔ warp)
+  google-mode [direct|warp|proxy]    маршрут Google/YouTube/Gmail/Antigravity (direct ↔ warp ↔ proxy)
+  google-proxy [set|status|off]      резидентский SOCKS5 прокси (SX.ORG) для всех доменов Google
+  obfs [on|rotate|off|status]        анти-ТСПУ обфускация Salamander (шифрование QUIC)
   warp-mode [wg-ipv4|socks5-ipv4]    переключить бэкенд WARP IPv4-only
   ru-bypass                          обход VPN для Сбербанка, Яндекса, LAN и ssh.exe
   domains                            список доменов через WARP
@@ -140,6 +146,8 @@ run_cli() {
         check-warp)             check_warp_cmd ;;
         test-ai)                test_ai ;;
         google-mode)            google_mode_cmd "${1:-}" ;;
+        google-proxy)           google_proxy_cmd "$@" ;;
+        obfs)                   obfs_cmd "${1:-}" "${2:-}" ;;
         warp-mode)              warp_mode_cmd "${1:-}" ;;
         ru-bypass)              show_ru_bypass ;;
         restart)                restart_server ;;
@@ -201,10 +209,12 @@ interactive_menu() {
         echo -e "   ${BOLD}14${NC} │ ⬆️   Обновить vpn-admin"
         echo -e "   ${BOLD}15${NC} │ 🇷🇺  Обход VPN для банков РФ, LAN и ssh.exe"
         echo -e "   ${BOLD}16${NC} │ 🩺  Диагностика канала WARP (check-warp)"
+        echo -e "   ${BOLD}17${NC} │ 🇺🇸  Резидентский SOCKS5 прокси Google (google-proxy)"
+        echo -e "   ${BOLD}18${NC} │ 🦎  Анти-ТСПУ обфускация Salamander (obfs)"
         echo ""
         echo -e "    ${RED}0${NC} │ 🚪  Выход"
         echo ""
-        prompt_read "  ${BOLD}Выбери пункт [0-16]: ${NC}" choice || exit 0
+        prompt_read "  ${BOLD}Выбери пункт [0-18]: ${NC}" choice || exit 0
 
         case "$choice" in
             1)  show_status ;;
@@ -223,6 +233,8 @@ interactive_menu() {
             14) self_update ;;
             15) show_ru_bypass ;;
             16) check_warp_cmd ;;
+            17) google_proxy_cmd ;;
+            18) obfs_cmd ;;
             0)  echo -e "\n  ${DIM}👋 До встречи!${NC}\n"; exit 0 ;;
             *)  echo -e "\n  ${RED}Неверный выбор. Попробуй ещё раз.${NC}"; sleep 1 ;;
         esac

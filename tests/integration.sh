@@ -129,6 +129,7 @@ t_check "сертификат содержит X509v3 SAN (DNS:${CERT_CN})" cert
 t_check "config.yaml — валидный YAML без дублей в ACL" yaml_is_valid_without_duplicates
 t_check "QUIC 120s тюнинг включён в config.yaml" config_has_quic_tuning "$CONFIG"
 t_check "DoT resolver включён в config.yaml" config_has_resolver "$CONFIG"
+[[ -n "$(get_obfs_password "$CONFIG")" ]] && t_ok "обфускация Salamander включена из коробки" || t_fail "Salamander выключен"
 t_check "vpn-admin установлен" test -x /usr/local/bin/vpn-admin
 t_check "модули lib установлены" test -f /usr/local/lib/vpn-admin/constants.sh
 t_check "vpn-healthcheck установлен" test -x /usr/local/bin/vpn-healthcheck
@@ -176,13 +177,14 @@ t_section "3. Команды vpn-admin и пакетная работа с до�
 # ============================================================
 
 PIN=$(cert_pin "$CERT_FILE")
+OBFS_NOW=$(get_obfs_password "$CONFIG")
 LINK_OUT=$(vpn-admin link 2>&1)
-[[ "$LINK_OUT" == *"pinSHA256=${PIN}"* && "$LINK_OUT" == *"sni=${CERT_CN}"* ]] \
-    && t_ok "vpn-admin link: корректный pinSHA256 и sni" || t_fail "vpn-admin link"
+[[ "$LINK_OUT" == *"pinSHA256=${PIN}"* && "$LINK_OUT" == *"sni=${CERT_CN}"* && "$LINK_OUT" == *"obfs=salamander&obfs-password=${OBFS_NOW}"* && "$LINK_OUT" == *":${HOP_INITIAL_PORT}?"* ]] \
+    && t_ok "vpn-admin link: 25443, Salamander, pinSHA256 и sni" || t_fail "vpn-admin link"
 STATUS_OUT=$(vpn-admin status 2>&1)
-[[ "$STATUS_OUT" == *"РАБОТАЕТ"* ]] && t_ok "vpn-admin status" || t_fail "vpn-admin status"
+[[ "$STATUS_OUT" == *"РАБОТАЕТ"* && "$STATUS_OUT" == *"Salamander"* ]] && t_ok "vpn-admin status" || t_fail "vpn-admin status"
 HELP_OUT=$(vpn-admin help 2>&1)
-[[ "$HELP_OUT" == *"check-warp"* && "$HELP_OUT" == *"warp-mode"* ]] && t_ok "vpn-admin help" || t_fail "vpn-admin help"
+[[ "$HELP_OUT" == *"check-warp"* && "$HELP_OUT" == *"warp-mode"* && "$HELP_OUT" == *"google-proxy"* && "$HELP_OUT" == *"obfs"* ]] && t_ok "vpn-admin help" || t_fail "vpn-admin help"
 
 rc_cmd=0
 vpn-admin no-such-command >/dev/null 2>&1 || rc_cmd=$?
@@ -289,6 +291,7 @@ t_section "8. Повторный запуск setup.sh (идемпотентно
 
 config_has_acl "$CONFIG" && vpn-admin add-domain "$CUSTOM_DOMAIN" >/dev/null 2>&1 || true
 PASSWORD_BEFORE=$(get_auth_password "$CONFIG")
+OBFS_BEFORE=$(get_obfs_password "$CONFIG")
 PIN_BEFORE=$(cert_pin "$CERT_FILE")
 
 if VPN_ADMIN_SOURCE_FILE="${REPO_DIR}/vpn-admin.sh" bash "${REPO_DIR}/setup.sh" > "${WORK_DIR}/setup-rerun.log" 2>&1; then
@@ -297,6 +300,7 @@ else
     t_fail "повторный setup.sh упал: $(tail -n 20 "${WORK_DIR}/setup-rerun.log")"
 fi
 [[ "$(get_auth_password "$CONFIG")" == "$PASSWORD_BEFORE" ]] && t_ok "пароль сохранён" || t_fail "пароль изменён"
+[[ "$(get_obfs_password "$CONFIG")" == "$OBFS_BEFORE" ]] && t_ok "ключ Salamander сохранён" || t_fail "ключ Salamander изменён"
 [[ "$(cert_pin "$CERT_FILE")" == "$PIN_BEFORE" ]] && t_ok "сертификат сохранён" || t_fail "сертификат пересоздан"
 if config_has_acl "$CONFIG"; then
     acl_has_domain "$CONFIG" "$CUSTOM_DOMAIN" && t_ok "пользовательский домен сохранён" || t_fail "домен потерян"

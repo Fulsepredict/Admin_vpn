@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -142,6 +143,7 @@ def bash(
     full_env.setdefault("VPN_ADMIN_OFFLINE_TEST", "1")
     full_env.setdefault("VPN_ADMIN_SKIP_BIN_VALIDATE", "1")
     full_env.setdefault("VPN_ADMIN_SYNC_APPLY", "1")
+    full_env.setdefault("VPN_ADMIN_PYTHON", to_bash_path(sys.executable))
     if env:
         full_env.update(env)
     prelude = f"source ./{source} >/dev/null 2>&1 || true\n" if source else ""

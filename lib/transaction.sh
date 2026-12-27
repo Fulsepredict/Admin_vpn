@@ -184,6 +184,8 @@ _execute_locked_transaction() {
         fi
 
         atomic_replace_file "$CONFIG" "$tmp"
+        chmod 640 "$CONFIG" 2>/dev/null || true
+        chown "root:$(hysteria_group)" "$CONFIG" 2>/dev/null || true
 
         if restart_and_verify; then
             log_action "CONFIG_CHANGED: ${description} (backup: ${backup})"
@@ -195,6 +197,8 @@ _execute_locked_transaction() {
         rollback_tmp=$(umask 077 && mktemp "$(dirname "$CONFIG")/.rollback.XXXXXX.yaml") || exit 1
         cp "$backup" "$rollback_tmp"
         atomic_replace_file "$CONFIG" "$rollback_tmp"
+        chmod 640 "$CONFIG" 2>/dev/null || true
+        chown "root:$(hysteria_group)" "$CONFIG" 2>/dev/null || true
         systemctl restart "$SERVICE" >/dev/null 2>&1 || true
         log_action "CONFIG_ROLLBACK: ${description} (restored: ${backup})"
         write_status_atomic "$status_file" "1|ROLLED_BACK|${backup}"

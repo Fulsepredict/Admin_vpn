@@ -81,10 +81,13 @@ show_status() {
             else
                 status_line "Sniffing:" "${YELLOW}● ВЫКЛЮЧЕН${NC} — выполни: vpn-admin upgrade"
             fi
-            local gmode
+            local gmode gp_addr=""
             gmode=$(get_google_mode "$CONFIG")
             if [[ "$gmode" == "direct" ]]; then
                 status_line "Google / Antigravity:" "${GREEN}● НАПРЯМУЮ${NC} (IPv4 сервера, mode: 4)"
+            elif [[ "$gmode" == "proxy" ]]; then
+                gp_addr=$(get_google_proxy_addr "$CONFIG")
+                status_line "Google / Antigravity:" "${GREEN}● РЕЗИДЕНТСКИЙ SOCKS5${NC} (${GOOGLE_PROXY_OUTBOUND} -> ${gp_addr}, ${#GOOGLE_DOMAINS[@]} доменов)"
             elif [[ "$gmode" == "mixed" ]]; then
                 status_line "Google / Antigravity:" "${RED}● РАССИНХРОН (mixed)${NC} — выполни: vpn-admin upgrade"
             else
@@ -92,6 +95,11 @@ show_status() {
             fi
         else
             status_line "Smart ACL:" "${YELLOW}○ НЕ НАСТРОЕН (только SSRF-защита)${NC}"
+        fi
+        if [[ -n "$(get_obfs_password "$CONFIG")" ]]; then
+            status_line "Salamander (Obfs):" "${GREEN}● ВКЛЮЧЁН${NC} (шифрование заголовков QUIC от ТСПУ)"
+        else
+            status_line "Salamander (Obfs):" "${YELLOW}○ ВЫКЛЮЧЕН${NC} (включить: vpn-admin obfs on)"
         fi
         if config_has_quic_tuning "$CONFIG"; then
             status_line "QUIC / Streaming:" "${GREEN}● АКТИВЕН${NC} (BBR-only + 120s idle + анти-MTU blackhole)"
@@ -171,25 +179,28 @@ show_link() {
         return 1
     fi
 
-    local ip pass pin label link
+    local ip pass pin obfs_pw label link
     ip=$(get_ip)
     pass=$(get_auth_password "$CONFIG")
     pin=$(cert_pin "$CERT_FILE" || true)
+    obfs_pw=$(get_obfs_password "$CONFIG" || true)
 
     while IFS=$'\t' read -r label link; do
         case "$label" in
-            hoponly)  echo -e "  ${BOLD}1. Анти-ТСПУ Hop-Only (порт ${HOP_INITIAL_PORT}, mport=${HOP_PORT_START}-${HOP_PORT_END} — РЕКОМЕНДУЕТСЯ в РФ при блоке UDP 443, Hop Interval=60s):${NC}" ;;
-            standard) echo -e "  ${BOLD}2. Статическая (только порт ${LISTEN_PORT} — для сетей без блокировки одиночного UDP 443):${NC}" ;;
-            porthop)  echo -e "  ${BOLD}3. С Port Hopping + 443 (mport=${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END}):${NC}" ;;
-            nopin)    echo -e "  ${BOLD}4. Port Hopping без pinSHA256 (для старых клиентов):${NC}" ;;
-            official) echo -e "  ${BOLD}5. Официальный формат Hysteria (диапазон портов в адресе):${NC}" ;;
+            antitspu) echo -e "  ${BOLD}1. Статическая Анти-ТСПУ (порт ${HOP_INITIAL_PORT} БЕЗ mport${obfs_pw:+ + Salamander} — ГЛАВНАЯ РЕКОМЕНДАЦИЯ В РФ):${NC}" ;;
+            hoponly)  echo -e "  ${BOLD}2. Анти-ТСПУ Hop-Only (порт ${HOP_INITIAL_PORT}, mport=${HOP_PORT_START}-${HOP_PORT_END} без 443):${NC}" ;;
+            standard) echo -e "  ${BOLD}3. Статическая 443 (только порт ${LISTEN_PORT} — для сетей без блока UDP 443):${NC}" ;;
+            porthop)  echo -e "  ${BOLD}4. С Port Hopping + 443 (mport=${LISTEN_PORT},${HOP_PORT_START}-${HOP_PORT_END}):${NC}" ;;
+            nopin)    echo -e "  ${BOLD}5. Анти-ТСПУ ${HOP_INITIAL_PORT} без pinSHA256 (для старых клиентов):${NC}" ;;
+            official) echo -e "  ${BOLD}6. Официальный формат Hysteria (диапазон портов в адресе):${NC}" ;;
             *)        echo -e "  ${BOLD}${label}:${NC}" ;;
         esac
         echo -e "  ${CYAN}${link}${NC}\n"
-    done < <(build_links "$ip" "$pass" "$pin")
+    done < <(build_links "$ip" "$pass" "$pin" "$obfs_pw")
 
-    [[ -n "$pin" ]] && echo -e "  ${DIM}pinSHA256 + sni=${CERT_CN} — защита от MITM и маскировка под HTTP/3.${NC}"
-    echo -e "  ${DIM}Для Windows 11 NekoBox рекомендуется: Stack=Mixed, MTU=1280, Hop Interval=60s, ssh.exe в direct.${NC}"
+    [[ -n "$obfs_pw" ]] && echo -e "  ${BOLD}Пароль обфускации Salamander:${NC} ${GREEN}${obfs_pw}${NC}"
+    [[ -n "$pin" ]] && echo -e "  ${DIM}pinSHA256 + sni=${CERT_CN} — защита от MITM.${NC}"
+    echo -e "  ${DIM}NekoBox Win11: Stack=Mixed, MTU=1280, порт ${HOP_INITIAL_PORT} без Hop Port, пустая Стратегия доменов*, udp://1.1.1.1 (ipv4_only).${NC}"
     pause
 }
 

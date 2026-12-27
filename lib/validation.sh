@@ -1,6 +1,17 @@
 #!/bin/bash
 # Валидация паролей, нормализация/батчинг доменов и безопасное чтение TTY.
 
+# Вызов интерпретатора Python 3 (обходит заглушку Microsoft Store python3.exe на Windows).
+run_python3() {
+    if [[ -n "${VPN_ADMIN_PYTHON:-}" ]]; then
+        "$VPN_ADMIN_PYTHON" "$@"
+    elif python3 -c "" >/dev/null 2>&1; then
+        python3 "$@"
+    else
+        python "$@"
+    fi
+}
+
 # version_ge A B — истина, если версия A >= B (например, 2.6.1 >= 2.5.2).
 version_ge() {
     local first
@@ -100,6 +111,41 @@ prompt_read() {
     return 0
 }
 
+# Безопасное чтение секрета из интерактивного TTY без эха символов на экран.
+prompt_secret() {
+    local prompt_text="$1"
+    local __out_var="$2"
+    [[ -t 0 ]] || return 1
+    echo -ne "$prompt_text"
+    local line=""
+    if ! IFS= read -r -s line; then
+        echo ""
+        return 1
+    fi
+    echo ""
+    line="${line//$'\r'/}"
+    printf -v "$__out_var" '%s' "$line"
+    return 0
+}
+
+# RFC 3986 percent-encoding для параметров URI (пароли Salamander и др.).
+uri_encode_param() {
+    local raw="$1" i ch ord out=""
+    local LC_ALL=C
+    for (( i = 0; i < ${#raw}; i++ )); do
+        ch="${raw:i:1}"
+        case "$ch" in
+            [A-Za-z0-9._~-]) out+="$ch" ;;
+            *)
+                printf -v ord '%d' "'$ch"
+                printf -v ch '%%%02X' "$ord"
+                out+="$ch"
+                ;;
+        esac
+    done
+    printf '%s\n' "$out"
+}
+
 # SHA-256 отпечаток сертификата (hex, без двоеточий) для параметра pinSHA256.
 cert_pin() {
     local cert="${1:-$CERT_FILE}" fingerprint
@@ -110,20 +156,27 @@ cert_pin() {
 }
 
 # Ссылки для клиентов: "метка<TAB>ссылка".
-# hoponly  — порт 25443 + mport=20000-50000 без порта 443 (против блока UDP 443 на ТСПУ).
+# antitspu — статический порт 25443 БЕЗ mport (+ obfs=salamander, главная рекомендация в РФ).
+# hoponly  — порт 25443 + mport=20000-50000 без порта 443.
 # standard — статический порт 443 (для сетей без блокировки одиночного UDP 443).
 # porthop  — port hopping (mport=443,20000-50000).
 build_links() {
-    local ip="$1" password="$2" pin="$3"
+    local ip="$1" password="$2" pin="$3" obfs_password="${4:-}"
     local base="insecure=1&sni=${CERT_CN}&alpn=h3"
+    if [[ -n "$obfs_password" ]]; then
+        local enc_obfs
+        enc_obfs=$(uri_encode_param "$obfs_password")
+        base="${base}&obfs=salamander&obfs-password=${enc_obfs}"
+    fi
     local pinned="$base"
     [[ -n "$pin" ]] && pinned="${base}&pinSHA256=${pin}"
     local hop_range="${HOP_PORT_START}-${HOP_PORT_END}"
     local ports="${LISTEN_PORT},${hop_range}"
 
-    printf 'hoponly\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-AntiTSPU\n' "$password" "$ip" "$HOP_INITIAL_PORT" "$pinned" "$hop_range"
+    printf 'antitspu\thy2://%s@%s:%s?%s#Hysteria2-Static-25443\n' "$password" "$ip" "$HOP_INITIAL_PORT" "$pinned"
+    printf 'hoponly\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-AntiTSPU-Hop\n' "$password" "$ip" "$HOP_INITIAL_PORT" "$pinned" "$hop_range"
     printf 'standard\thy2://%s@%s:%s?%s#Hysteria2\n' "$password" "$ip" "$LISTEN_PORT" "$pinned"
     printf 'porthop\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop\n' "$password" "$ip" "$LISTEN_PORT" "$pinned" "$ports"
-    printf 'nopin\thy2://%s@%s:%s?%s&mport=%s#Hysteria2-PortHop-NoPin\n' "$password" "$ip" "$LISTEN_PORT" "$base" "$ports"
+    printf 'nopin\thy2://%s@%s:%s?%s#Hysteria2-Static-25443-NoPin\n' "$password" "$ip" "$HOP_INITIAL_PORT" "$base"
     printf 'official\thysteria2://%s@%s:%s/?%s#Hysteria2-Official\n' "$password" "$ip" "$ports" "$pinned"
 }

@@ -42,6 +42,8 @@ VPN_LIB_FILES=(
     config.sh
     acl.sh
     transaction.sh
+    obfs.sh
+    google_proxy.sh
     warp.sh
     healthcheck.sh
     ui_commands.sh
@@ -82,6 +84,12 @@ SNIFF_UDP_PORTS="443"
 QUIC_IDLE_TIMEOUT="120s"
 UDP_IDLE_TIMEOUT="120s"
 MIN_HYSTERIA_VERSION="2.5.2"
+
+# Выделенный резидентский SOCKS5-контур для экосистемы Google (SX.ORG US Sticky)
+GOOGLE_PROXY_OUTBOUND="google_us"
+GOOGLE_PROXY_TRACE_URL="${VPN_ADMIN_PROXY_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+GOOGLE_PROXY_API_CHECK_URL="${VPN_ADMIN_PROXY_API_URL:-https://generativelanguage.googleapis.com/v1beta/models?key=TEST}"
+GOOGLE_PROXY_EXPECTED_LOC="${VPN_ADMIN_PROXY_EXPECTED_LOC:-US}"
 
 WARP_CONNECT_WAIT_SEC=20
 SERVICE_START_WAIT_SEC=2

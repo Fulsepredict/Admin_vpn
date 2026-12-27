@@ -14,10 +14,11 @@ CLIENT_START_WAIT_SEC=15
 WRONG_PIN="0000000000000000000000000000000000000000000000000000000000000000"
 
 link_for() {
-    local kind="$1" password pin
+    local kind="$1" password pin obfs_pw
     password=$(get_auth_password "$CONFIG")
     pin=$(cert_pin "$CERT_FILE")
-    build_links "$HOST_IP" "$password" "$pin" | awk -F'\t' -v k="$kind" '$1 == k { print $2 }'
+    obfs_pw=$(get_obfs_password "$CONFIG" || true)
+    build_links "$HOST_IP" "$password" "$pin" "$obfs_pw" | awk -F'\t' -v k="$kind" '$1 == k { print $2 }'
 }
 
 setup_netns() {
@@ -108,13 +109,20 @@ else
         t_fail "официальная ссылка: клиент не подключился: $(tail -n 5 "${WORK_DIR}/client.log")"
     fi
 
-    HOP_ONLY_LINK="hysteria2://$(get_auth_password "$CONFIG")@${HOST_IP}:${HOP_PORT_START}-${HOP_PORT_END}/?insecure=1&sni=${CERT_CN}&pinSHA256=${PIN}"
-    if start_client "$HOP_ONLY_LINK"; then
+    if start_client "$(link_for antitspu)"; then
         TRACE=$(trace_via_client hostname)
-        [[ "$(warp_state "$TRACE")" != "none" ]] && t_ok "только диапазон ${HOP_PORT_START}-${HOP_PORT_END}: NAT --dst-type LOCAL работает" \
-            || t_fail "только диапазон портов: нет ответа"
+        [[ "$(warp_state "$TRACE")" != "none" ]] && t_ok "ссылка antitspu (статический порт 25443 без mport + Salamander): трафик идёт" \
+            || t_fail "ссылка antitspu: нет ответа через туннель"
     else
-        t_fail "только диапазон портов: клиент не подключился"
+        t_fail "ссылка antitspu: клиент не подключился: $(tail -n 5 "${WORK_DIR}/client.log")"
+    fi
+
+    if start_client "$(link_for hoponly)"; then
+        TRACE=$(trace_via_client hostname)
+        [[ "$(warp_state "$TRACE")" != "none" ]] && t_ok "ссылка hoponly (25443 + диапазон ${HOP_PORT_START}-${HOP_PORT_END} без 443): NAT --dst-type LOCAL работает" \
+            || t_fail "ссылка hoponly: нет ответа"
+    else
+        t_fail "ссылка hoponly: клиент не подключился"
     fi
 
     WRONG_LINK="$(link_for standard)"

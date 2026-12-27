@@ -226,7 +226,20 @@ def installer_security_urls_and_readme_invariants() -> None:
     const_lib = sorted(bash('printf "%s\\n" "${VPN_LIB_FILES[@]}"').stdout.splitlines())
     assert actual_lib == const_lib, f"Манифест VPN_LIB_FILES расходится с lib/: {actual_lib} != {const_lib}"
     readme = read_text("README.md")
-    for doc_item in ("vpn-admin upgrade", "add-domain", "check-warp", "warp-mode", "pinSHA256", "google-mode", "ru-bypass"):
+    for doc_item in (
+        "vpn-admin upgrade",
+        "add-domain",
+        "check-warp",
+        "warp-mode",
+        "pinSHA256",
+        "google-mode",
+        "google-proxy",
+        "Salamander",
+        "25443",
+        "udp://1.1.1.1",
+        "ipv4_only",
+        "ru-bypass",
+    ):
         assert doc_item in readme, f"В README.md не описано: {doc_item}"
 
 

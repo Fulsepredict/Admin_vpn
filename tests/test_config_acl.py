@@ -155,12 +155,18 @@ def sniff_quic_and_links_identical_in_both_scripts() -> None:
     b = bash(call, source=ADMIN).stdout
     assert a == b
     links = dict(line.split("\t", 1) for line in a.strip().splitlines())
-    assert set(links) == {"hoponly", "porthop", "standard", "nopin", "official"}
-    assert "203.0.113.7:25443?" in links["hoponly"] and "mport=20000-50000#Hysteria2-AntiTSPU" in links["hoponly"]
+    assert set(links) == {"antitspu", "hoponly", "porthop", "standard", "nopin", "official"}
+    assert "203.0.113.7:25443?" in links["antitspu"] and "#Hysteria2-Static-25443" in links["antitspu"]
+    assert "mport=" not in links["antitspu"]
+    assert "203.0.113.7:25443?" in links["hoponly"] and "mport=20000-50000#Hysteria2-AntiTSPU-Hop" in links["hoponly"]
     assert "mport=443," not in links["hoponly"]
     assert "pinSHA256=ab12cd" in links["standard"] and "sni=bing.com" in links["standard"]
     no_pin = bash('build_links "203.0.113.7" "Pass_word-123" ""', source=ADMIN).stdout
-    assert "pinSHA256" not in no_pin
+    assert "pinSHA256" not in no_pin and "obfs=" not in no_pin
+    with_obfs = bash('build_links "203.0.113.7" "Pass_word-123" "ab12cd" "Sal_Key-77"', source=ADMIN).stdout
+    obfs_links = dict(line.split("\t", 1) for line in with_obfs.strip().splitlines())
+    for k, url in obfs_links.items():
+        assert "obfs=salamander&obfs-password=Sal_Key-77" in url, f"{k}: нет Salamander в {url}"
 
 
 @test

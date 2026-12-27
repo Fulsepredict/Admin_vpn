@@ -20,6 +20,8 @@ LIB_FILES=(
     config.sh
     acl.sh
     transaction.sh
+    obfs.sh
+    google_proxy.sh
     warp.sh
     healthcheck.sh
     ui_commands.sh
@@ -114,5 +116,7 @@ echo "  vpn-admin                     — интерактивное меню"
 echo "  vpn-admin status              — статус сервера, WARP IPv4-only и sniffing"
 echo "  vpn-admin check-warp          — сверка Direct vs WARP (стек IPv4/IPv6, MTU)"
 echo "  vpn-admin warp-mode wg-ipv4   — переключить WARP на ядровой WireGuard IPv4-only"
-echo "  vpn-admin upgrade -y          — обновить конфиг (QUIC 120s, порты 5228, домены)"
+echo "  vpn-admin google-proxy set    — привязать резидентский SOCKS5 (SX.ORG) для Google"
+echo "  vpn-admin obfs on             — включить анти-ТСПУ шифрование Salamander"
+echo "  vpn-admin upgrade -y          — обновить конфиг (сохраняя Salamander и google_us)"
 echo ""

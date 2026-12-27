@@ -167,14 +167,60 @@ check_warp_diagnostics() {
             echo -e "  ${YELLOW}⚠ Сертификат старого образца без X509v3 SAN (pinSHA256 работает штатно)${NC}"
         fi
     fi
+    if [[ -f "$CONFIG" ]]; then
+        if [[ -n "$(get_obfs_password "$CONFIG")" ]]; then
+            echo -e "  ${GREEN}✅ Анти-ТСПУ обфускация Salamander активна${NC}"
+        else
+            echo -e "  ${YELLOW}⚠ Обфускация Salamander выключена (включить: vpn-admin obfs on)${NC}"
+        fi
+    fi
     if [[ -f "$CONFIG" ]] && config_has_acl "$CONFIG"; then
-        local gmode
+        local gmode gp_addr=""
         gmode=$(get_google_mode "$CONFIG")
         if [[ "$gmode" == "mixed" ]]; then
             echo -e "  ${RED}❌ Обнаружен split-brain доменов Google! Выполни: vpn-admin upgrade -y${NC}"
             return 1
+        elif [[ "$gmode" == "proxy" ]]; then
+            gp_addr=$(get_google_proxy_addr "$CONFIG")
+            echo -e "  ${GREEN}✅ Контур Google (${#GOOGLE_DOMAINS[@]} доменов, включая YouTube/Gmail): proxy (${GOOGLE_PROXY_OUTBOUND} -> ${gp_addr})${NC}"
+        else
+            echo -e "  ${GREEN}✅ Контур Google (${#GOOGLE_DOMAINS[@]} доменов, включая YouTube/Gmail): ${gmode}${NC}"
         fi
-        echo -e "  ${GREEN}✅ Контур Google (${#GOOGLE_DOMAINS[@]} доменов, включая YouTube/Gmail): ${gmode}${NC}"
     fi
+    return 0
+}
+
+check_site_via_warp() {
+    local name="$1" url="$2" code
+    if [[ -d "/sys/class/net/${WARP_WG_IFACE}" ]] \
+        && grep -Eq "^[[:space:]]+bindDevice:[[:space:]]*${WARP_WG_IFACE}([[:space:]]|$)" "$CONFIG" 2>/dev/null; then
+        code=$(curl -4 -s -o /dev/null -w "%{http_code}" --interface "$WARP_WG_IFACE" \
+            --connect-timeout 6 --max-time 15 "$url" 2>/dev/null || true)
+    else
+        code=$(curl -s -o /dev/null -w "%{http_code}" -x "socks5h://127.0.0.1:${WARP_PORT}" \
+            --connect-timeout 6 --max-time 15 "$url" 2>/dev/null || true)
+    fi
+    case "$code" in
+        2??|3??|404) printf "  %-28s ${GREEN}✅ Доступен (HTTP %s)${NC}\n" "$name" "$code" ;;
+        403)         printf "  %-28s ${YELLOW}⚠ HTTP 403 (антибот-заглушка Cloudflare, в браузере работает)${NC}\n" "$name" ;;
+        *)           printf "  %-28s ${RED}❌ Нет ответа (HTTP %s)${NC}\n" "$name" "${code:-000}" ;;
+    esac
+}
+
+test_ai() {
+    header "🧪 Тест обхода антифрода (ИИ, Antigravity, Google & Meta)"
+    if ! check_warp_diagnostics; then
+        pause
+        return 1
+    fi
+    echo ""
+    check_site_via_warp "ChatGPT (chatgpt.com)" "https://chatgpt.com"
+    check_site_via_warp "Claude (claude.ai)" "https://claude.ai"
+    check_site_via_warp "Instagram" "https://www.instagram.com"
+    check_site_via_warp "YouTube (youtube.com)" "https://www.youtube.com"
+    check_site_via_warp "Gemini API (googleapis)" "https://generativelanguage.googleapis.com"
+    check_site_via_warp "Antigravity (cloudcode-pa)" "https://cloudcode-pa.googleapis.com"
+    echo ""
+    pause
     return 0
 }

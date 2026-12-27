@@ -11,6 +11,7 @@ import sys
 
 import test_config_acl  # noqa: F401
 import test_ops_security  # noqa: F401
+import test_salamander_proxy  # noqa: F401
 import test_warp_guard  # noqa: F401
 from test_helpers import BASH, TESTS
 

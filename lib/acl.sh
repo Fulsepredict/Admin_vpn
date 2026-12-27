@@ -84,7 +84,11 @@ acl_list_domains() {
 }
 
 acl_has_domain() { grep -Fq "warp_proxy(suffix:${2})" "$1"; }
-acl_has_domain_configured() { grep -Fq "warp_proxy(suffix:${2})" "$1" || grep -Fq "direct(suffix:${2})" "$1"; }
+acl_has_domain_configured() {
+    grep -Fq "warp_proxy(suffix:${2})" "$1" \
+        || grep -Fq "direct(suffix:${2})" "$1" \
+        || grep -Fq "${GOOGLE_PROXY_OUTBOUND}(suffix:${2})" "$1"
+}
 
 is_google_domain() {
     local target="$1" g
@@ -95,14 +99,21 @@ is_google_domain() {
 }
 
 get_google_mode() {
-    local file="$1" dom direct_cnt=0 warp_cnt=0
+    local file="$1" dom direct_cnt=0 warp_cnt=0 proxy_cnt=0
     for dom in "${GOOGLE_DOMAINS[@]}"; do
         grep -Fq "direct(suffix:${dom})" "$file" && direct_cnt=$(( direct_cnt + 1 ))
         grep -Fq "warp_proxy(suffix:${dom})" "$file" && warp_cnt=$(( warp_cnt + 1 ))
+        grep -Fq "${GOOGLE_PROXY_OUTBOUND}(suffix:${dom})" "$file" && proxy_cnt=$(( proxy_cnt + 1 ))
     done
-    if (( direct_cnt > 0 && warp_cnt == 0 )); then echo "direct"
-    elif (( direct_cnt > 0 && warp_cnt > 0 )); then echo "mixed"
-    else echo "warp"; fi
+    if (( proxy_cnt > 0 && direct_cnt == 0 && warp_cnt == 0 )); then
+        if config_has_google_proxy_outbound "$file"; then echo "proxy"; else echo "mixed"; fi
+    elif (( direct_cnt > 0 && warp_cnt == 0 && proxy_cnt == 0 )); then
+        echo "direct"
+    elif (( direct_cnt == 0 && proxy_cnt == 0 )); then
+        echo "warp"
+    else
+        echo "mixed"
+    fi
 }
 
 acl_add_domains_batch() {
@@ -117,7 +128,11 @@ acl_add_domains_batch() {
     gmode=$(get_google_mode "$file")
     for dom in "${domains[@]}"; do
         out="warp_proxy"
-        if [[ "$gmode" == "direct" ]] && is_google_domain "$dom"; then out="direct"; fi
+        if is_google_domain "$dom"; then
+            if [[ "$gmode" == "direct" ]]; then out="direct"
+            elif [[ "$gmode" == "proxy" ]]; then out="$GOOGLE_PROXY_OUTBOUND"
+            fi
+        fi
         grep -Fq "${out}(suffix:${dom})" "$file" && continue
         rules_to_insert+=$'\n'"    - ${out}(suffix:${dom})"
     done
@@ -174,6 +189,9 @@ set_google_mode_in_file() {
     case "$mode" in
         direct) target_outbound="direct" ;;
         warp)   target_outbound="warp_proxy" ;;
+        proxy)
+            config_has_google_proxy_outbound "$file" || return 3
+            target_outbound="$GOOGLE_PROXY_OUTBOUND" ;;
         *)      return 2 ;;
     esac
     config_has_acl "$file" || return 3
@@ -183,11 +201,12 @@ set_google_mode_in_file() {
     done
     missing="${missing#$'\n'}"
     tmp=$(mktemp)
-    awk -v gset="$gset" -v out="$target_outbound" -v extra="$missing" '
+    awk -v gset="$gset" -v out="$target_outbound" -v extra="$missing" -v gp="$GOOGLE_PROXY_OUTBOUND" '
         {
             line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
-            if (match(line, /^- (warp_proxy|direct)\(suffix:[^)]+\)$/)) {
-                dom = line; sub(/^- (warp_proxy|direct)\(suffix:/, "", dom); sub(/\)$/, "", dom)
+            pat = "^- (warp_proxy|direct|" gp ")\\(suffix:[^)]+\\)$"
+            if (match(line, pat)) {
+                dom = line; sub("^- (warp_proxy|direct|" gp ")\\(suffix:", "", dom); sub(/\)$/, "", dom)
                 if (index(gset, "|" dom "|") > 0) {
                     match($0, /^[[:space:]]+/)
                     print substr($0, 1, RLENGTH) "- " out "(suffix:" dom ")"
@@ -224,6 +243,10 @@ render_config() {
 
     printf 'listen: :%s\n\ntls:\n  cert: %s\n  key: %s\n\nauth:\n  type: password\n  password: %s\n\n' \
         "$LISTEN_PORT" "$HYSTERIA_CERT" "$HYSTERIA_KEY" "$password"
+    if [[ -n "${OBFS_PASSWORD:-}" ]]; then
+        obfs_block "$OBFS_PASSWORD"
+        printf '\n'
+    fi
     quic_block
     printf '\n'
     resolver_block
@@ -310,8 +333,14 @@ upgrade_config_file() {
 
     if [[ "$current_google_mode" == "direct" ]]; then
         set_google_mode_in_file "$file" "direct"
+    elif [[ "$current_google_mode" == "proxy" ]]; then
+        set_google_mode_in_file "$file" "proxy"
     elif [[ "$current_google_mode" == "mixed" ]]; then
-        set_google_mode_in_file "$file" "warp"
+        if config_has_google_proxy_outbound "$file" && grep -Fq "${GOOGLE_PROXY_OUTBOUND}(suffix:" "$file"; then
+            set_google_mode_in_file "$file" "proxy"
+        else
+            set_google_mode_in_file "$file" "warp"
+        fi
         echo "google-split-brain-fixed"
     fi
     return 0

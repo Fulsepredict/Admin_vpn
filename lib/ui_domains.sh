@@ -1,23 +1,6 @@
 #!/bin/bash
 # Команды управления доменами WARP (пакетный ввод CLI/TUI), google-mode,
-# warp-mode (IPv4-only), диагностика check-warp / test-ai, upgrade и self-update.
-
-check_site_via_warp() {
-    local name="$1" url="$2" code
-    if [[ -d "/sys/class/net/${WARP_WG_IFACE}" ]] \
-        && grep -Eq "^[[:space:]]+bindDevice:[[:space:]]*${WARP_WG_IFACE}([[:space:]]|$)" "$CONFIG" 2>/dev/null; then
-        code=$(curl -4 -s -o /dev/null -w "%{http_code}" --interface "$WARP_WG_IFACE" \
-            --connect-timeout 6 --max-time 15 "$url" 2>/dev/null || true)
-    else
-        code=$(curl -s -o /dev/null -w "%{http_code}" -x "socks5h://127.0.0.1:${WARP_PORT}" \
-            --connect-timeout 6 --max-time 15 "$url" 2>/dev/null || true)
-    fi
-    case "$code" in
-        2??|3??|404) printf "  %-28s ${GREEN}✅ Доступен (HTTP %s)${NC}\n" "$name" "$code" ;;
-        403)         printf "  %-28s ${YELLOW}⚠ HTTP 403 (антибот-заглушка Cloudflare, в браузере работает)${NC}\n" "$name" ;;
-        *)           printf "  %-28s ${RED}❌ Нет ответа (HTTP %s)${NC}\n" "$name" "${code:-000}" ;;
-    esac
-}
+# google-proxy (резидентский SOCKS5 SX.ORG), warp-mode (IPv4-only) и check-warp.
 
 check_warp_cmd() {
     header "🩺 Диагностика канала Cloudflare WARP (Direct vs WARP IPv4-only)"
@@ -25,24 +8,6 @@ check_warp_cmd() {
     check_warp_diagnostics || rc=$?
     pause
     return "$rc"
-}
-
-test_ai() {
-    header "🧪 Тест обхода антифрода (ИИ, Antigravity, Google & Meta)"
-    if ! check_warp_diagnostics; then
-        pause
-        return 1
-    fi
-    echo ""
-    check_site_via_warp "ChatGPT (chatgpt.com)" "https://chatgpt.com"
-    check_site_via_warp "Claude (claude.ai)" "https://claude.ai"
-    check_site_via_warp "Instagram" "https://www.instagram.com"
-    check_site_via_warp "YouTube (youtube.com)" "https://www.youtube.com"
-    check_site_via_warp "Gemini API (googleapis)" "https://generativelanguage.googleapis.com"
-    check_site_via_warp "Antigravity (cloudcode-pa)" "https://cloudcode-pa.googleapis.com"
-    echo ""
-    pause
-    return 0
 }
 
 list_domains() {
@@ -169,16 +134,22 @@ google_mode_cmd() {
     current=$(get_google_mode "$CONFIG")
     echo -e "  ${BOLD}Текущий режим:${NC} ${CYAN}${current}${NC}"
     echo -e "  ${DIM}• direct — напрямую через IPv4 сервера (mode: 4, если родной IP США чист в Google)${NC}"
-    echo -e "  ${DIM}• warp   — все ${#GOOGLE_DOMAINS[@]} доменов Google/YouTube/Gmail единым контуром через WARP IPv4-only${NC}\n"
+    echo -e "  ${DIM}• warp   — все ${#GOOGLE_DOMAINS[@]} доменов Google/YouTube/Gmail единым контуром через WARP IPv4-only${NC}"
+    echo -e "  ${DIM}• proxy  — через настроенный резидентский SOCKS5 (${GOOGLE_PROXY_OUTBOUND} / SX.ORG)${NC}\n"
 
     if [[ -z "$mode" ]]; then
-        prompt_read "  Выбери режим (direct / warp): " mode || return 1
+        prompt_read "  Выбери режим (direct / warp / proxy): " mode || return 1
     fi
     mode="${mode,,}"
-    if [[ "$mode" != "direct" && "$mode" != "warp" ]]; then
-        fail "Укажи режим: vpn-admin google-mode direct  или  vpn-admin google-mode warp"
+    if [[ "$mode" != "direct" && "$mode" != "warp" && "$mode" != "proxy" ]]; then
+        fail "Укажи режим: vpn-admin google-mode [direct|warp|proxy]"
         pause
         return 2
+    fi
+    if [[ "$mode" == "proxy" ]] && ! config_has_google_proxy_outbound "$CONFIG"; then
+        fail "Контур ${GOOGLE_PROXY_OUTBOUND} ещё не настроен. Сначала выполни: vpn-admin google-proxy set"
+        pause
+        return 3
     fi
 
     if apply_config_change "google_mode_${mode}" set_google_mode_in_file "$mode"; then
@@ -189,6 +160,109 @@ google_mode_cmd() {
     fi
     pause
     return 1
+}
+
+# shellcheck disable=SC2120
+google_proxy_cmd() {
+    header "🇺🇸 Резидентский SOCKS5-контур Google / Antigravity / YouTube (SX.ORG)"
+    if [[ ! -f "$CONFIG" ]] || ! config_has_acl "$CONFIG"; then
+        fail "Smart ACL не настроен"; pause; return 1
+    fi
+    local sub="${1:-}" opt="${2:-}"
+    if [[ -z "$sub" ]]; then
+        echo -e "   ${BOLD}1${NC} │ Настроить / обновить SOCKS5 прокси (set)"
+        echo -e "   ${BOLD}2${NC} │ Показать статус и проверить выход в Google ESF (status --check)"
+        echo -e "   ${BOLD}3${NC} │ Отключить прокси и вернуть Google в WARP (off)"
+        echo -e "   ${BOLD}0${NC} │ Назад\n"
+        local ch=""
+        prompt_read "  Выбери действие [0-3]: " ch || return 0
+        case "$ch" in
+            1) sub="set" ;;
+            2) sub="status"; opt="--check" ;;
+            3) sub="off" ;;
+            0) return 0 ;;
+            *) fail "Неверный выбор"; pause; return 2 ;;
+        esac
+    fi
+    case "${sub,,}" in
+        status)
+            local addr masked gmode creds probe=""
+            gmode=$(get_google_mode "$CONFIG")
+            if config_has_google_proxy_outbound "$CONFIG"; then
+                addr=$(get_google_proxy_addr "$CONFIG")
+                masked=$(get_google_proxy_masked_user "$CONFIG")
+                status_line "Outbound ${GOOGLE_PROXY_OUTBOUND}:" "${GREEN}● НАСТРОЕН${NC} (${addr}, login: ${masked:-***})"
+            else
+                status_line "Outbound ${GOOGLE_PROXY_OUTBOUND}:" "${YELLOW}○ НЕ НАСТРОЕН${NC}"
+            fi
+            status_line "Контур Google (${#GOOGLE_DOMAINS[@]}):" "${CYAN}${gmode}${NC}"
+            if [[ "$opt" == "--check" ]] && config_has_google_proxy_outbound "$CONFIG"; then
+                creds=$(_extract_google_proxy_creds "$CONFIG") || { fail "Не удалось прочитать google_us"; pause; return 1; }
+                if ! probe=$(verify_google_proxy_live <<< "$creds"); then
+                    unset creds; fail "Проверка SOCKS5 / Google ESF не прошла"; pause; return 1
+                fi
+                unset creds
+                ok "Живая проверка ОК: выходной IP=${probe%|*} (loc=${probe#*|}), Google ESF принял регион"
+            fi
+            pause; return 0 ;;
+        set)
+            if [[ -n "$opt" && "$opt" != "--stdin" ]] || (( $# > 2 )); then
+                fail "Не передавай логин/пароль в аргументах CLI (утечка в ps aux)! Используй интерактивный ввод или --stdin."
+                return 2
+            fi
+            local parsed addr="" user="" pw="" _end="" port_in="" raw_in="" err_msg="" probe_res=""
+            if [[ "$opt" == "--stdin" ]]; then
+                parsed=$(parse_socks5_spec) || { fail "Ошибка разбора SOCKS5 строки из stdin"; return 2; }
+                { IFS= read -r addr; IFS= read -r user; IFS= read -r pw; IFS= read -r _end; } <<< "$parsed"
+                unset parsed
+            else
+                prompt_read "  1) Адрес прокси (Host:Port или строка SX.ORG): " raw_in || return 1
+                parsed=$(parse_socks5_spec <<< "$raw_in") || { fail "Некорректная строка прокси"; pause; return 2; }
+                { IFS= read -r addr; IFS= read -r user; IFS= read -r pw; IFS= read -r _end; } <<< "$parsed"
+                unset parsed raw_in
+                if [[ -n "$addr" && "$addr" != *:* ]]; then
+                    prompt_read "  1б) Порт SOCKS5 (например 9999 или 443): " port_in || return 1
+                    addr="${addr}:${port_in//[[:space:]]/}"
+                fi
+                [[ -z "$user" ]] && { prompt_read "  2) Логин (Username): " user || return 1; }
+                [[ -z "$pw" ]] && { prompt_secret "  3) Пароль (Password, ввод скрыт): " pw || return 1; }
+            fi
+            local creds_blob="${addr}"$'\n'"${user}"$'\n'"${pw}"
+            unset user pw
+            if ! validate_socks5_tuple <<< "$creds_blob"; then
+                unset creds_blob; fail "Неверный формат Host:Port (1..65535), логина или пароля (RFC 1929 <= 255 байт)"; pause; return 2
+            fi
+            if [[ "${VPN_ADMIN_SKIP_PROXY_LIVE_CHECK:-0}" != "1" ]]; then
+                if ! probe_res=$(verify_google_proxy_live <<< "$creds_blob" 2>&1); then
+                    err_msg="$probe_res"; unset creds_blob
+                    fail "Pre-check прокси отклонён (${err_msg}) — конфиг VPN не затронут"; pause; return 1
+                fi
+                ok "Pre-check ОК: IP=${probe_res%|*} (loc=${probe_res#*|}), Google ESF = en-US"
+            fi
+            mkdir -p "$RUN_STATE_DIR" 2>/dev/null || true
+            chmod 700 "$RUN_STATE_DIR" 2>/dev/null || true
+            local secret_file
+            secret_file=$(umask 077 && mktemp "${RUN_STATE_DIR}/gproxy.XXXXXX") || { unset creds_blob; return 1; }
+            printf '%s\n' "$creds_blob" > "$secret_file"
+            unset creds_blob
+            if apply_config_change "google_proxy_set" _apply_google_proxy_from_secret_file "$secret_file"; then
+                rm -f "$secret_file"
+                ok "Все ${#GOOGLE_DOMAINS[@]} доменов Google переведены на ${GOOGLE_PROXY_OUTBOUND} (${addr})"
+                log_action "GOOGLE_PROXY_ENABLED: ${addr}"
+                pause; return 0
+            fi
+            rm -f "$secret_file"; pause; return 1 ;;
+        off)
+            if apply_config_change "google_proxy_off" remove_google_proxy_in_file; then
+                ok "Контур ${GOOGLE_PROXY_OUTBOUND} отключён и удалён, домены Google возвращены в WARP"
+                log_action "GOOGLE_PROXY_DISABLED"
+                pause; return 0
+            fi
+            pause; return 1 ;;
+        *)
+            fail "Использование: vpn-admin google-proxy [set [--stdin] | status [--check] | off]"
+            pause; return 2 ;;
+    esac
 }
 
 # shellcheck disable=SC2120
@@ -248,13 +322,15 @@ warp_mode_cmd() {
 # shellcheck disable=SC2119
 domains_menu() {
     while true; do
-        header "🌐 Домены WARP, Google и режим IPv4-only"
+        header "🌐 Домены WARP, Google Proxy (SX.ORG), Salamander и IPv4-only"
         echo -e "   ${BOLD}1${NC} │ Показать список доменов WARP"
         echo -e "   ${BOLD}2${NC} │ Добавить домены в WARP (списком через пробел/запятую)"
         echo -e "   ${BOLD}3${NC} │ Убрать домены из WARP (списком через пробел/запятую)"
-        echo -e "   ${BOLD}4${NC} │ Переключить режим Google / YouTube / Antigravity (direct ↔ warp)"
-        echo -e "   ${BOLD}5${NC} │ Переключить бэкенд WARP IPv4-only (wg-ipv4 ↔ socks5-ipv4)"
-        echo -e "   ${BOLD}6${NC} │ Диагностика канала WARP (check-warp)"
+        echo -e "   ${BOLD}4${NC} │ Режим Google / YouTube / Antigravity (direct ↔ warp ↔ proxy)"
+        echo -e "   ${BOLD}5${NC} │ Резидентский SOCKS5 прокси Google (google-proxy: SX.ORG)"
+        echo -e "   ${BOLD}6${NC} │ Обфускация Salamander против ТСПУ (obfs)"
+        echo -e "   ${BOLD}7${NC} │ Бэкенд WARP IPv4-only (wg-ipv4 ↔ socks5-ipv4)"
+        echo -e "   ${BOLD}8${NC} │ Диагностика канала WARP (check-warp)"
         echo -e "   ${BOLD}0${NC} │ Назад\n"
         local choice=""
         prompt_read "  ${BOLD}Выбери пункт: ${NC}" choice || return 0
@@ -263,8 +339,10 @@ domains_menu() {
             2) add_domain ;;
             3) remove_domain ;;
             4) google_mode_cmd ;;
-            5) warp_mode_cmd ;;
-            6) check_warp_cmd ;;
+            5) google_proxy_cmd ;;
+            6) obfs_cmd ;;
+            7) warp_mode_cmd ;;
+            8) check_warp_cmd ;;
             0) return 0 ;;
             *) echo -e "\n  ${RED}Неверный выбор${NC}"; sleep 1 ;;
         esac

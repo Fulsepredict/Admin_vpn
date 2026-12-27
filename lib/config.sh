@@ -311,3 +311,15 @@ set_warp_outbound_in_file() {
     ' "$file" > "$tmp" || { rm -f "$tmp"; return 3; }
     replace_file_content "$file" "$tmp"
 }
+
+resolve_password() {
+    local file="${1:-$HYSTERIA_CONFIG}" existing=""
+    if [[ -f "$file" ]]; then
+        existing=$(get_auth_password "$file" || true)
+    fi
+    if [[ "$existing" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
+        printf '%s\n' "$existing"
+    else
+        generate_password
+    fi
+}

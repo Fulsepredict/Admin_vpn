@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from typing import Any, List, Tuple
+import json
 
 try:
     import yaml as _pyyaml  # type: ignore[import-untyped]
@@ -26,7 +27,12 @@ def _parse_scalar(raw: str) -> Any:
         return None
     if val[0] in ("[", "{") or val.endswith("["):
         raise YAMLSyntaxError(f"Unsupported or broken inline bracket expression: {raw!r}")
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+    if val.startswith('"') and val.endswith('"'):
+        try:
+            return json.loads(val)
+        except ValueError:
+            return val[1:-1]
+    if val.startswith("'") and val.endswith("'"):
         return val[1:-1]
     # Срезаем inline-комментарий, если перед # есть пробел
     for idx, ch in enumerate(val):

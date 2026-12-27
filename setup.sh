@@ -39,7 +39,7 @@ _bootstrap_setup_libs() {
         trap _cleanup_setup_stage EXIT
         mkdir -p "${_SETUP_STAGE_DIR}/lib"
         local bootstrap_files=(
-            constants.sh validation.sh config.sh acl.sh transaction.sh
+            constants.sh validation.sh config.sh acl.sh transaction.sh obfs.sh google_proxy.sh
             warp.sh healthcheck.sh ui_commands.sh ui_domains.sh lifecycle.sh warp_ipv4_guard.py
         )
         for f in "${bootstrap_files[@]}"; do
@@ -65,6 +65,10 @@ source "${SETUP_LIB_DIR}/config.sh"
 source "${SETUP_LIB_DIR}/acl.sh"
 # shellcheck source=lib/transaction.sh
 source "${SETUP_LIB_DIR}/transaction.sh"
+# shellcheck source=lib/obfs.sh
+source "${SETUP_LIB_DIR}/obfs.sh"
+# shellcheck source=lib/google_proxy.sh
+source "${SETUP_LIB_DIR}/google_proxy.sh"
 # shellcheck source=lib/warp.sh
 source "${SETUP_LIB_DIR}/warp.sh"
 # shellcheck source=lib/healthcheck.sh
@@ -190,18 +194,6 @@ install_hysteria() {
     ok "Hysteria 2 ${version:-?} установлен"
 }
 
-resolve_password() {
-    local existing=""
-    if [[ -f "$HYSTERIA_CONFIG" ]]; then
-        existing=$(get_auth_password "$HYSTERIA_CONFIG" || true)
-    fi
-    if [[ "$existing" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
-        printf '%s\n' "$existing"
-    else
-        generate_password
-    fi
-}
-
 secure_permissions() {
     local group
     group=$(hysteria_group)
@@ -217,26 +209,32 @@ secure_permissions() {
 }
 
 write_config() {
-    step 6 "Генерация конфигурации Hysteria 2..."
-    mkdir -p "$HYSTERIA_DIR"
+    step 6 "Генерация конфигурации Hysteria 2 (Salamander + QUIC 120s + DoT)..."
+    mkdir -p "$HYSTERIA_DIR" && chmod 750 "$HYSTERIA_DIR"
     ensure_certificate || die "Не удалось создать TLS сертификат"
     VPN_PASSWORD=$(resolve_password)
+    OBFS_PASSWORD=$(resolve_obfs_password "$HYSTERIA_CONFIG")
 
-    local custom_domains=() preserved_gmode="warp"
+    local custom_domains=() old_gmode="warp" preserved_gmode="warp" had_gproxy=false old_backup="" tmp
     if [[ -f "$HYSTERIA_CONFIG" ]]; then
         mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
-        cp -p "$HYSTERIA_CONFIG" "${BACKUP_DIR}/config_before_setup_$(date +%Y%m%d_%H%M%S).yaml"
+        old_backup="${BACKUP_DIR}/config_before_setup_$(date +%Y%m%d_%H%M%S).yaml"
+        cp -p "$HYSTERIA_CONFIG" "$old_backup" && chmod 600 "$old_backup"
         mapfile -t custom_domains < <(custom_domains_from_config "$HYSTERIA_CONFIG")
-        [[ "$(get_google_mode "$HYSTERIA_CONFIG")" == "direct" ]] && preserved_gmode="direct"
+        old_gmode=$(get_google_mode "$HYSTERIA_CONFIG")
+        [[ "$old_gmode" == "direct" ]] && preserved_gmode="direct"
+        config_has_google_proxy_outbound "$HYSTERIA_CONFIG" && had_gproxy=true
     fi
 
-    local tmp
-    tmp=$(mktemp)
-    PRESERVE_GOOGLE_MODE="$preserved_gmode" WARP_BACKEND="$WARP_BACKEND" \
+    tmp=$(umask 077 && mktemp "${HYSTERIA_DIR}/.render.XXXXXX.yaml")
+    OBFS_PASSWORD="$OBFS_PASSWORD" PRESERVE_GOOGLE_MODE="$preserved_gmode" WARP_BACKEND="$WARP_BACKEND" \
         render_config "$VPN_PASSWORD" "$WARP_ENABLED" "${custom_domains[@]}" > "$tmp"
+    if [[ "$had_gproxy" == true && -n "$old_backup" ]]; then
+        preserve_google_proxy_across_render "$old_backup" "$tmp" "$old_gmode" || warn "Не перенесён google_us"
+    fi
     atomic_replace_file "$HYSTERIA_CONFIG" "$tmp"
     secure_permissions
-    ok "Конфиг сохранён (QUIC 120s + DoT + SSRF + WARP=${WARP_ENABLED})"
+    ok "Конфиг сохранён (Salamander + QUIC 120s + DoT + SSRF + WARP=${WARP_ENABLED})"
 }
 
 configure_firewall() {
@@ -303,25 +301,26 @@ EOF
 }
 
 print_summary() {
-    local server_ip pin label link hoponly="" standard=""
+    local server_ip pin label link antitspu="" standard=""
     server_ip=$(get_public_ip)
     pin=$(cert_pin "$HYSTERIA_CERT" || true)
     while IFS=$'\t' read -r label link; do
         case "$label" in
-            hoponly)  hoponly="$link" ;;
+            antitspu) antitspu="$link" ;;
             standard) standard="$link" ;;
             *)        ;;
         esac
-    done < <(build_links "$server_ip" "$VPN_PASSWORD" "$pin")
+    done < <(build_links "$server_ip" "$VPN_PASSWORD" "$pin" "${OBFS_PASSWORD:-}")
 
     echo -e "\n${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "${GREEN}${BOLD}  ✅ УСТАНОВКА ENTERPRISE VPN ЗАВЕРШЕНА!${NC}"
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}\n"
-    echo -e "  ${BOLD}IP сервера:${NC}   ${server_ip}"
-    echo -e "  ${BOLD}Пароль VPN:${NC}   ${VPN_PASSWORD}"
-    echo -e "  ${BOLD}1. Анти-ТСПУ ссылка (порт ${HOP_INITIAL_PORT}, mport=${HOP_PORT_START}-${HOP_PORT_END} без блока UDP 443, Hop Interval=60s):${NC}\n  ${CYAN}${hoponly}${NC}\n"
+    echo -e "  ${BOLD}IP сервера:${NC}        ${server_ip}"
+    echo -e "  ${BOLD}Пароль VPN:${NC}        ${VPN_PASSWORD}"
+    echo -e "  ${BOLD}Пароль Salamander:${NC} ${OBFS_PASSWORD:-выкл}"
+    echo -e "  ${BOLD}1. Анти-ТСПУ ссылка (порт ${HOP_INITIAL_PORT} БЕЗ mport + Salamander — рекомендуется в РФ):${NC}\n  ${CYAN}${antitspu}${NC}\n"
     echo -e "  ${BOLD}2. Статическая ссылка (порт ${LISTEN_PORT}):${NC}\n  ${DIM}${standard}${NC}\n"
-    echo -e "  ${DIM}Панель: vpn-admin | Проверка WARP: vpn-admin check-warp${NC}\n"
+    echo -e "  ${DIM}Панель: vpn-admin | Прокси Google (SX.ORG): vpn-admin google-proxy set${NC}\n"
 }
 
 main() {
